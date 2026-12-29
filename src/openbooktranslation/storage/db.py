@@ -136,7 +136,28 @@ def open_db(path: Path, *, migrations_dir: Traversable | Path | None = None) -> 
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         migrate(conn, migrations)
+        # Older databases may sit past migration 0009 without its ALTER TABLE
+        # columns having run (for example when created by a build where
+        # migration 0009 was added after the database was already at a later
+        # version). Ensure the columns exist, idempotently.
+        _ensure_revision_columns(conn)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _ensure_revision_columns(conn: sqlite3.Connection) -> None:
+    """Add ``category``, ``severity`` and ``reason`` to ``revisions`` when missing.
+
+    Migration 0009 adds them, but databases that already sat at a later
+    ``user_version`` never ran it. SQLite lacks ``ALTER TABLE ... ADD COLUMN
+    IF NOT EXISTS``, so check first.
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "revisions" not in tables:
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(revisions)")}
+    for column in ("category", "severity", "reason"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE revisions ADD COLUMN {column} TEXT")

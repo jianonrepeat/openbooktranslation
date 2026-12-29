@@ -29,6 +29,7 @@ MAX_SYSTEM_PROMPT_BYTES = 64 * 1024
 TRANSLATE_TEMPLATE = "translate.j2"
 ANALYZE_TEMPLATE = "analyze.j2"
 REVIEW_TEMPLATE = "review.j2"
+VERIFY_TEMPLATE = "verify.j2"
 METADATA_TEMPLATE = "metadata.j2"
 
 
@@ -59,11 +60,41 @@ def _term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(before + folded + after)
 
 
+def _term_spans(term: str, haystack: str) -> list[tuple[int, int]]:
+    """All (start, end) spans where ``term`` matches ``haystack``."""
+    return [(match.start(), match.end()) for match in _term_pattern(term).finditer(haystack)]
+
+
 def filter_glossary(entries: Sequence[GlossaryEntry], texts: Iterable[str]) -> list[GlossaryEntry]:
     """The glossary entries whose term occurs in ``texts`` (case-insensitive, whole words for
-    alphabetic scripts, placeholders ignored), in glossary order."""
+    alphabetic scripts, placeholders ignored), in glossary order.
+
+    When one term's match sits inside a longer term's match at the same place
+    (for example ``raising range`` inside ``check-raising range``), only the
+    longer, more specific term is reported. Otherwise a single phrase would flag
+    two different glossary entries that happen to nest, producing spurious
+    "needs attention" findings even though they mean different things. A shorter
+    term is still kept when it also occurs on its own, outside any longer term.
+    """
     haystack = "\n".join(strip_placeholders(text) for text in texts).casefold()
-    return [entry for entry in entries if _term_pattern(entry.term).search(haystack)]
+    # One entry per match occurrence: (entry_index, start, end).
+    matches: list[tuple[int, int, int]] = []
+    for index, entry in enumerate(entries):
+        for start, end in _term_spans(entry.term, haystack):
+            matches.append((index, start, end))
+    # A match is dropped when a longer match fully contains it, so the most
+    # specific term wins at each location.
+    dominated: set[tuple[int, int, int]] = set()
+    for index, start, end in matches:
+        length = end - start
+        for other_index, other_start, other_end in matches:
+            if other_index == index and other_start == start and other_end == end:
+                continue
+            if other_start <= start and other_end >= end and (other_end - other_start) > length:
+                dominated.add((index, start, end))
+                break
+    kept = {index for (index, start, end) in matches if (index, start, end) not in dominated}
+    return [entry for index, entry in enumerate(entries) if index in kept]
 
 
 def _source(source_language: str) -> str | None:
@@ -162,6 +193,29 @@ def render_review_system(
             followup=followup,
             dialogue=dialogue,
             source_dialogue=source_dialogue,
+        )
+
+    return _render_with_glossary(render, glossary)
+
+
+def render_verify_system(
+    *,
+    source_language: str,
+    target_language: str,
+    style_prompt: str = "",
+    style_notes: str = "",
+    glossary: Sequence[GlossaryEntry] = (),
+) -> str:
+    """The system prompt of the LLM verification pass (same glossary handling as review)."""
+    template = _environment().get_template(VERIFY_TEMPLATE)
+
+    def render(entries: Sequence[GlossaryEntry]) -> str:
+        return template.render(
+            source_language=_source(source_language),
+            target_language=target_language,
+            style_prompt=style_prompt.strip(),
+            style_notes=style_notes.strip(),
+            glossary=entries,
         )
 
     return _render_with_glossary(render, glossary)

@@ -374,6 +374,7 @@ class LLMReviewer:
         should_stop: Callable[[], bool] = lambda: False,
         context: QAContext | None = None,
         repair: Repair | None = None,
+        exclude_revised: bool = False,
     ) -> None:
         self.repo = repo
         self.engine = engine
@@ -398,6 +399,10 @@ class LLMReviewer:
         """Blocks sent in the follow-up round."""
         self.unrepaired: list[str] = []
         """Blocks reported with an omission or untranslated text that could not be repaired."""
+        self._exclude_revised = exclude_revised
+        """Skip blocks that already have a revision (from this or an earlier review pass),
+        so a paused-or-crashed polish run continues where it left off instead of re-reviewing
+        them."""
         self._done = 0
         self._total = 0
 
@@ -427,6 +432,9 @@ class LLMReviewer:
         if self.job_id is not None:
             done = await self.repo.revised_in_job(self.job_id)
             blocks = [block for block in blocks if block.id not in done]
+        if self._exclude_revised:
+            revised = await self.repo.revised_blocks()
+            blocks = [block for block in blocks if block.id not in revised]
         return blocks
 
     async def run(self, scope: Iterable[int] | None, outcome: ReviewOutcome) -> None:
@@ -766,6 +774,7 @@ class ReviewPass:
         emit: Emit,
         should_stop: Callable[[], bool] = lambda: False,
         repair: Repair | None = None,
+        exclude_revised: bool = False,
     ) -> None:
         self.repo = repo
         self.config = config
@@ -780,6 +789,7 @@ class ReviewPass:
             should_stop=should_stop,
             context=context,
             repair=repair,
+            exclude_revised=exclude_revised,
         )
 
     async def run(self, scope: Iterable[int] | None = None) -> ReviewOutcome:

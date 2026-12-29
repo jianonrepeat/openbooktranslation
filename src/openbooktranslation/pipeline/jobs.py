@@ -18,8 +18,9 @@ A job translates every block in its scope that is ``pending`` or ``failed``; ``d
   runs and while it recovers or changes the project's jobs, so another process (``obt serve``
   next to ``obt translate``) gets :class:`ProjectLockedError` instead of "recovering" a live
   job.
-- **Retranslate**: :meth:`JobManager.retranslate` runs a one-chunk job over a few blocks and
-  waits for it (with a timeout); it never pauses (a rate limit fails it).
+- **Retranslate**: :meth:`JobManager.retranslate` runs a job over the selected blocks (chunked
+  by ``chunk_tokens`` in reading order) and waits for it (with a timeout); it never pauses (a
+  rate limit fails it).
 - **Quality stages** (E07): with ``stages.analyze.enabled``, a job first runs the analysis
   when the project has none yet (an engine error other than a rate limit or a sign-in problem
   is reported as ``stage.failed`` and the job translates without it). With
@@ -64,7 +65,7 @@ from openbooktranslation.embeddings.factory import create_embedder
 from openbooktranslation.engines.base import Engine
 from openbooktranslation.engines.errors import AuthRequired, EngineError, RateLimited
 from openbooktranslation.engines.registry import UnknownEngineError, create_engine
-from openbooktranslation.pipeline.chunker import Chunk
+from openbooktranslation.pipeline.chunker import make_chunks
 from openbooktranslation.pipeline.config import PipelineConfig, stage_engine_config
 from openbooktranslation.pipeline.events import EventBus, EventType
 from openbooktranslation.pipeline.glossary import GlossaryEntry
@@ -82,6 +83,7 @@ from openbooktranslation.pipeline.stages.metadata import (
 )
 from openbooktranslation.pipeline.stages.review import QASummary, ReviewPass, qa_context, run_qa
 from openbooktranslation.pipeline.stages.translate import Draft, TranslateStage
+from openbooktranslation.pipeline.stages.verify import VerifyOutcome, VerifyStage
 from openbooktranslation.storage.errors import ProjectLockedError
 from openbooktranslation.storage.lock import ProjectLock
 from openbooktranslation.storage.project import Project
@@ -95,7 +97,20 @@ from openbooktranslation.storage.repository import (
 
 logger = logging.getLogger(__name__)
 
+
 PauseReason = Literal["user", "rate_limited", "auth_required"]
+
+
+def _polish_emit(bus: EventBus, project_slug: str) -> Callable[[EventType, dict[str, Any]], None]:
+    """Emit review progress events on the project bus during a polish run (``job_id=None`` so
+    the polish SSE stream shows them; lifecycle events use the real job id)."""
+
+    def emit(type: EventType, data: dict[str, Any]) -> None:
+        bus.publish(type, project=project_slug, job_id=None, **data)
+
+    return emit
+
+
 EngineFactory = Callable[[PipelineConfig], Engine]
 EmbedderFactory = Callable[[PipelineConfig], Embedder | None]
 """Builds the embedder of a configuration, ``None`` when embeddings are off (E17)."""
@@ -156,6 +171,14 @@ class RetranslateTimeout(JobError):
 
     def __init__(self, timeout: float) -> None:
         super().__init__(f"the retranslation did not finish within {timeout:g} s")
+        self.timeout = timeout
+
+
+class VerifyTimeout(JobError):
+    """A verification batch took longer than its timeout; it was stopped."""
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__(f"the verification did not finish within {timeout:g} s")
         self.timeout = timeout
 
 
@@ -695,10 +718,10 @@ class JobManager:
         notes: Mapping[str, str] | None = None,
         model: str | None = None,
     ) -> RetranslateOutcome:
-        """Translate ``block_ids`` again as one chunk, in a job of their own, and wait for it.
+        """Translate ``block_ids`` again as one job, chunked by ``chunk_tokens``, and wait for it.
 
-        The blocks are requeued (``done``/``failed``/``edited`` → ``pending``) and sent in one
-        request with the current ``pipeline.yaml``. Edited blocks need ``force=True``
+        The blocks are requeued (``done``/``failed``/``edited`` → ``pending``) and sent in
+        reading order with the current ``pipeline.yaml``. Edited blocks need ``force=True``
         (otherwise :class:`BlockEditedError`). Raises :class:`JobAlreadyRunning` if a job runs.
 
         ``notes`` (block id → reviewer guidance) go into the request for those blocks only and
@@ -708,8 +731,8 @@ class JobManager:
         Engine errors that would pause a normal job (:class:`RateLimited`,
         :class:`AuthRequired`) fail this job instead, put the blocks back to ``pending`` and
         are re-raised. Other engine errors mark the blocks ``failed`` (see
-        :attr:`RetranslateOutcome.error`). After ``timeout`` seconds the job is stopped,
-        marked ``failed`` and :class:`RetranslateTimeout` is raised.
+        :attr:`RetranslateOutcome.error`). After ``timeout`` seconds per chunk the job is
+        stopped, marked ``failed`` and :class:`RetranslateTimeout` is raised.
         """
         ids = list(dict.fromkeys(block_ids))
         if not ids:
@@ -732,6 +755,9 @@ class JobManager:
             await repo.requeue(ids)
             blocks = [await repo.get_block(block_id) for block_id in ids]
             scope = sorted({block.document_idx for block in blocks})
+            ordered = sorted(blocks, key=lambda block: (block.document_idx, block.seq))
+            chunks = sum(1 for _ in make_chunks(ordered, config.stages.translate.chunk_tokens))
+            budget = None if timeout is None else timeout * max(1, chunks)
             job = await repo.create_job(JobSpec(pipeline=config, scope=scope, blocks=ids))
         except BaseException:
             lock.release()
@@ -743,12 +769,12 @@ class JobManager:
         )
         handle.task = task
         try:
-            return await asyncio.wait_for(asyncio.shield(task), timeout)
+            return await asyncio.wait_for(asyncio.shield(task), budget)
         except TimeoutError:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await repo.reset_stale_in_progress()
-            error = RetranslateTimeout(timeout or 0.0)
+            error = RetranslateTimeout(budget or 0.0)
             await repo.update_job_status(job.id, JobStatus.FAILED, reason=str(error))
             counts = await progress_counts(repo, set(scope))
             self._publish(handle, "job.failed", error=str(error), **progress_data(counts))
@@ -790,8 +816,17 @@ class JobManager:
                 notes=notes,
                 embedder=self._context_embedder(config),
             )
+            ordered = sorted(blocks, key=lambda block: (block.document_idx, block.seq))
+            done: list[str] = []
+            failed: list[str] = []
+            error: str | None = None
             try:
-                outcome = await stage.run_chunk(Chunk(tuple(blocks)))
+                for chunk in make_chunks(ordered, config.stages.translate.chunk_tokens):
+                    chunk_outcome = await stage.run_chunk(chunk)
+                    done.extend(chunk_outcome.done)
+                    failed.extend(chunk_outcome.failed)
+                    if error is None and chunk_outcome.failed:
+                        error = (await repo.get_block(chunk_outcome.failed[0])).error
             except Exception as exc:
                 if not isinstance(exc, RateLimited | AuthRequired):
                     logger.exception(
@@ -803,17 +838,266 @@ class JobManager:
                 counts = await progress_counts(repo, scope)
                 self._publish(handle, "job.failed", error=reason, **progress_data(counts))
                 raise
-            error = None
-            if outcome.failed:
-                error = (await repo.get_block(outcome.failed[0])).error
             record = await repo.update_job_status(handle.job_id, JobStatus.COMPLETED)
             counts = await progress_counts(repo, scope)
             self._publish(handle, "job.completed", **progress_data(counts))
-            return RetranslateOutcome(
-                job=record, done=outcome.done, failed=outcome.failed, error=error
-            )
+            return RetranslateOutcome(job=record, done=done, failed=failed, error=error)
         finally:
             _release(handle)
+
+    async def verify_corrected(
+        self,
+        project: Project,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 - a timed-out batch needs cleanup
+    ) -> VerifyOutcome:
+        """Verify every block the review corrected, as one batch, without creating a job row.
+
+        Runs under the project lock so a translate job cannot start meanwhile. Raises
+        :class:`JobAlreadyRunning` while a job runs, :class:`ProjectLockedError` when another
+        process holds the project, :class:`VerifyTimeout` on timeout, and the engine's
+        :class:`RateLimited` / :class:`AuthRequired`. Returns :class:`VerifyOutcome`.
+        """
+        self._check_not_running(project)
+        repo = project.repo
+        lock = self._lock(project)
+        try:
+            await self._ensure_recovered(project)
+            config = project.load_pipeline()
+            engine = self._engine_factory(config)
+            items = await repo.verifiable_blocks()
+            if not items:
+                return VerifyOutcome(verified=[], failed=[])
+            scope = sorted({block.document_idx for block, _ in items})
+            chunk_tokens = max(1, config.stages.translate.chunk_tokens // 3)
+            chunks = sum(1 for _ in make_chunks([block for block, _ in items], chunk_tokens))
+            budget = None if timeout is None else timeout * max(1, chunks)
+            self._cancel_timer(project)
+        except BaseException:
+            lock.release()
+            raise
+        handle = JobHandle(project=project, job_id=0, scope=scope, engine=engine, lock=lock)
+        self._handles[project.paths.root] = handle
+        task = asyncio.create_task(self._verify_corrected(handle, config, engine, items))
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), budget)
+        except TimeoutError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise VerifyTimeout(budget or 0.0) from None
+
+    async def _verify_corrected(
+        self,
+        handle: JobHandle,
+        config: PipelineConfig,
+        engine: Engine,
+        items: list[tuple[BlockRecord, str]],
+    ) -> VerifyOutcome:
+        project = handle.project
+        repo = project.repo
+        total = len(items)
+        done = 0
+
+        def on_progress(chunk_done: int, chunk_total: int) -> None:
+            nonlocal done
+            done = chunk_done
+            # Project-level progress (no job row exists for verify), so the frontend can
+            # subscribe to a project-scoped event stream and show a progress bar.
+            self.bus.publish(
+                "job.progress",
+                project=project.slug,
+                job_id=None,
+                done=done,
+                total=total,
+            )
+
+        try:
+            stage = VerifyStage(
+                repo=repo,
+                engine=engine,
+                config=config,
+                glossary=project.load_glossary(),
+            )
+            return await stage.run(items, on_progress=on_progress)
+        finally:
+            _release(handle)
+
+    async def polish(
+        self,
+        project: Project,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 - a timed-out batch needs cleanup
+    ) -> JobRecord:
+        """Polish the whole book: re-run QA + LLM review pass over every translated block.
+
+        Runs as a background job with a persisted job row, under the project lock so a
+        translate job cannot start meanwhile. Progress is published as ``review.progress``
+        events to the project bus so the frontend can show a progress bar. A pause, a rate
+        limit or a sign-in requirement pauses the job; :meth:`resume_polish` continues it
+        (skipping blocks this or an earlier run already revised). A crash leaves the job
+        ``interrupted`` and the next polish run picks up where it left off.
+
+        Raises :class:`JobAlreadyRunning` while a job runs, :class:`ProjectLockedError` when
+        another process holds the project, and the engine's :class:`RateLimited` /
+        :class:`AuthRequired` (those surface as a paused job, not a raised error). Returns
+        the :class:`JobRecord`; use :meth:`wait` (or the SSE stream) for the outcome.
+        """
+        self._check_not_running(project)
+        repo = project.repo
+        lock = self._lock(project)
+        try:
+            await self._ensure_recovered(project)
+            config = project.load_pipeline()
+            engine = self._engine_factory(config)
+            blocks = await repo.translated_blocks()
+            scope = sorted({block.document_idx for block in blocks})
+            chunk_tokens = max(1, config.stages.translate.chunk_tokens // 2)
+            chunks = sum(1 for _ in make_chunks(blocks, chunk_tokens))
+            budget = None if timeout is None or not blocks else timeout * max(1, chunks)
+            self._cancel_timer(project)
+            job = await repo.create_job(JobSpec(pipeline=config, scope=scope))
+        except BaseException:
+            lock.release()
+            raise
+        handle = JobHandle(project=project, job_id=job.id, scope=scope, engine=engine, lock=lock)
+        self._handles[project.paths.root] = handle
+        self._publish(
+            handle,
+            "job.started",
+            engine=config.engine.id,
+            model=config.engine.model,
+            scope=scope,
+        )
+        handle.task = asyncio.create_task(self._polish(handle, config, engine, blocks, budget))
+        return job
+
+    async def _polish(
+        self,
+        handle: JobHandle,
+        config: PipelineConfig,
+        engine: Engine,
+        blocks: list[BlockRecord],
+        budget: float | None,
+    ) -> JobRecord:
+        project = handle.project
+        repo = project.repo
+        scope = _set(handle.scope)
+
+        try:
+            context = qa_context(
+                config,
+                await repo.project_info(),
+                project.load_glossary(),
+                embedder=self._embedder_factory(config),
+            )
+            stage = ReviewPass(
+                repo=repo,
+                engine=engine,
+                config=config,
+                glossary=project.load_glossary(),
+                context=context,
+                job_id=handle.job_id,
+                emit=_polish_emit(self.bus, project.slug),
+                should_stop=lambda: handle.stop is not None,
+                exclude_revised=True,
+            )
+            try:
+                outcome = await asyncio.wait_for(asyncio.shield(stage.run(None)), budget)
+            except RateLimited as exc:
+                resume_after = (
+                    None
+                    if exc.retry_after is None
+                    else self._clock() + timedelta(seconds=max(0.0, exc.retry_after))
+                )
+                return await self._pause(handle, "rate_limited", resume_after, message=exc.message)
+            except AuthRequired as exc:
+                return await self._pause(
+                    handle, "auth_required", None, message=exc.message, hint=exc.hint
+                )
+            except TimeoutError:
+                record = await repo.update_job_status(
+                    handle.job_id, JobStatus.FAILED, reason="timeout"
+                )
+                self._publish(handle, "job.failed", error="timeout")
+                return record
+        except Exception as exc:
+            logger.exception("polish job %d of %s failed", handle.job_id, project.slug)
+            reason = f"{type(exc).__name__}: {exc}"[:_MAX_REASON_CHARS]
+            record = await repo.update_job_status(handle.job_id, JobStatus.FAILED, reason=reason)
+            self._publish(handle, "job.failed", error=reason)
+            return record
+        finally:
+            _release(handle)
+
+        if outcome.stopped:
+            if handle.stop == "cancel":
+                record = await repo.update_job_status(handle.job_id, JobStatus.CANCELLED)
+                self._publish(handle, "job.cancelled")
+                return record
+            return await self._pause(handle, "user", None)
+
+        record = await repo.update_job_status(handle.job_id, JobStatus.COMPLETED)
+        counts = await progress_counts(repo, scope)
+        self._publish(
+            handle,
+            "job.completed",
+            revised=list(outcome.revised),
+            discarded=list(outcome.discarded),
+            sent=outcome.sent,
+            **progress_data(counts),
+        )
+        return record
+
+    async def resume_polish(self, project: Project) -> JobRecord:
+        """Resume the project's paused polish job with the current pipeline config.
+
+        Blocks already revised (by this or an earlier run) are skipped, so resuming continues
+        where the pause left off. Raises :class:`JobNotRunning` when no job is paused.
+        """
+        self._check_not_running(project)
+        lock = self._lock(project)
+        try:
+            await self._ensure_recovered(project)
+            latest = await project.repo.latest_job()
+            if latest is None or latest.status is not JobStatus.PAUSED:
+                lock.release()
+                raise JobNotRunning(project.slug)
+            config = project.load_pipeline()
+            engine = self._engine_factory(config)
+            self._cancel_timer(project)
+            job = await project.repo.update_job_status(latest.id, JobStatus.RUNNING)
+            blocks = await project.repo.translated_blocks()
+        except BaseException:
+            lock.release()
+            raise
+        handle = JobHandle(
+            project=project,
+            job_id=job.id,
+            scope=_stored_scope(latest),
+            engine=engine,
+            lock=lock,
+        )
+        self._handles[project.paths.root] = handle
+        self._publish(handle, "job.resumed", engine=config.engine.id, model=config.engine.model)
+        handle.task = asyncio.create_task(self._polish(handle, config, engine, blocks, None))
+        return job
+
+    async def revert_polish(self, project: Project) -> list[str]:
+        """Revert the latest job's review revisions: restore each revised block to its
+        ``old_text`` and delete those revisions. A block edited since is left alone. Returns
+        the restored block ids."""
+        self._check_not_running(project)
+        repo = project.repo
+        lock = self._lock(project)
+        try:
+            latest = await repo.latest_job()
+            if latest is None:
+                lock.release()
+                return []
+            reverted = await repo.revert_revisions(latest.id)
+        finally:
+            lock.release()
+        return reverted
 
     async def shutdown(self) -> None:
         """Stop every task at once (like a crash: the next start recovers the projects)."""

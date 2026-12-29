@@ -334,6 +334,24 @@ def merge_revision_notes(
     return categories, severity, reasons
 
 
+class VerificationRecord(BaseModel):
+    """Whether an LLM verification agreed a review correction held up."""
+
+    model_config = ConfigDict(frozen=True)
+
+    block_id: str
+    verdict: Literal["ok", "flagged"]
+    text_hash: str
+    """SHA-256 of the translation that was verified."""
+    reason: str
+    """The verifier's explanation, empty when the verdict is ``ok``."""
+    dismissed_at: str | None = None
+    """When the person marked the flag as fine (``None``: still open)."""
+    engine: str | None = None
+    model: str | None = None
+    created_at: str
+
+
 class FindingLike(Protocol):
     """What :meth:`Repository.replace_findings` stores (``qa.Finding`` fits)."""
 
@@ -494,6 +512,15 @@ _DISMISSED = (
     " AND x.text_hash = obt_text_hash(xt.text))"
 )
 """SQL: whether finding ``f`` is dismissed for its block's current translation."""
+
+_CONFIRMED = (
+    "EXISTS (SELECT 1 FROM qa_findings f JOIN qa_dismissals d ON d.block_id = f.block_id"
+    ' AND d."check" = f."check"'
+    " WHERE f.block_id = b.id AND d.dismissed_by = 'review'"
+    " AND d.text_hash = obt_text_hash(t.text))"
+)
+"""SQL: whether block ``b`` has a finding dismissed by the LLM review pass
+("confirmed by the review") for its current translation."""
 _FINDING_COLUMNS = (
     'f.id, f.block_id, b.document_idx, f."check", f.severity, f.message, f.created_at,'
     " f.data, d.dismissed_by, d.reason, d.engine, d.model, d.job_id, d.created_at"
@@ -508,6 +535,9 @@ _FINDING_DISMISSAL = (
 _REVISION_COLUMNS = (
     "id, block_id, job_id, old_text, new_text, engine, model, created_at, category, severity,"
     " reason"
+)
+_VERIFICATION_COLUMNS = (
+    "block_id, verdict, text_hash, reason, dismissed_at, engine, model, created_at"
 )
 
 
@@ -551,6 +581,19 @@ def _revision_record(row: Sequence[Any]) -> RevisionRecord:
     )
 
 
+def _verification_record(row: Sequence[Any]) -> VerificationRecord:
+    return VerificationRecord(
+        block_id=row[0],
+        verdict=row[1],
+        text_hash=row[2],
+        reason=row[3],
+        dismissed_at=row[4],
+        engine=row[5],
+        model=row[6],
+        created_at=row[7],
+    )
+
+
 def _in_batches(ids: Sequence[str], size: int = 500) -> Iterable[Sequence[str]]:
     """Slices of ``ids`` small enough for SQLite's limit on bound parameters."""
     for start in range(0, len(ids), size):
@@ -566,12 +609,21 @@ def _delete_findings(conn: sqlite3.Connection, ids: Sequence[str]) -> None:
 
 
 def _text_changed(conn: sqlite3.Connection, ids: Sequence[str]) -> None:
-    """The translations of ``ids`` changed: their findings and dismissals describe the old
-    text, so both go (re-running QA alone keeps dismissals)."""
+    """The translations of ``ids`` changed: their findings, dismissals and verifications
+    describe the old text, so all three go (re-running QA alone keeps dismissals)."""
     _delete_findings(conn, ids)
+    _delete_verifications(conn, ids)
     for part in _in_batches(ids):
         conn.execute(
             f"DELETE FROM qa_dismissals WHERE block_id IN ({_placeholders(len(part))})",  # noqa: S608
+            part,
+        )
+
+
+def _delete_verifications(conn: sqlite3.Connection, ids: Sequence[str]) -> None:
+    for part in _in_batches(ids):
+        conn.execute(
+            f"DELETE FROM verifications WHERE block_id IN ({_placeholders(len(part))})",  # noqa: S608
             part,
         )
 
@@ -581,6 +633,7 @@ def _block_filters(
     status: TranslationStatus | None,
     check: str | None,
     revised: bool | None,
+    confirmed: bool | None = None,
     include_dismissed: bool = False,
 ) -> tuple[str, list[Any]]:
     """The ``WHERE`` clause (and its parameters) of a filtered block listing."""
@@ -600,6 +653,8 @@ def _block_filters(
     if revised is not None:
         exists = "EXISTS (SELECT 1 FROM revisions r WHERE r.block_id = b.id)"
         where += f" AND {exists}" if revised else f" AND NOT {exists}"
+    if confirmed is not None:
+        where += f" AND {_CONFIRMED}" if confirmed else f" AND NOT {_CONFIRMED}"
     return where, params
 
 
@@ -876,19 +931,24 @@ class Repository:
         *,
         check: str | None = None,
         revised: bool | None = None,
+        confirmed: bool | None = None,
         include_dismissed: bool = False,
     ) -> list[BlockRecord]:
         """The blocks of one document in reading order, optionally filtered and paginated.
 
         ``check`` keeps the blocks with a QA finding of that check (:data:`ANY_CHECK`: any
         finding), dismissed findings left out unless ``include_dismissed``; ``revised`` keeps
-        the blocks with (``True``) or without (``False``) an LLM revision.
+        the blocks with (``True``) or without (``False``) an LLM revision; ``confirmed`` keeps
+        the blocks with (``True``) or without (``False``) a finding dismissed by the LLM
+        review pass ("confirmed by the review").
         """
         if offset < 0:
             raise ValueError(f"offset must be >= 0, got {offset}")
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be >= 0, got {limit}")
-        where, params = _block_filters(document_idx, status, check, revised, include_dismissed)
+        where, params = _block_filters(
+            document_idx, status, check, revised, confirmed, include_dismissed
+        )
         sql = f"SELECT {_BLOCK_COLUMNS}{_BLOCK_FROM}{where} ORDER BY b.seq LIMIT ? OFFSET ?"
         params += [-1 if limit is None else limit, offset]
 
@@ -904,10 +964,13 @@ class Repository:
         *,
         check: str | None = None,
         revised: bool | None = None,
+        confirmed: bool | None = None,
         include_dismissed: bool = False,
     ) -> int:
         """How many blocks :meth:`blocks` returns with these filters (without pagination)."""
-        where, params = _block_filters(document_idx, status, check, revised, include_dismissed)
+        where, params = _block_filters(
+            document_idx, status, check, revised, confirmed, include_dismissed
+        )
         sql = f"SELECT count(*){_BLOCK_FROM}{where}"
 
         def query(conn: sqlite3.Connection) -> int:
@@ -1657,6 +1720,217 @@ class Repository:
             return {row[0] for row in rows}
 
         return await self._read(query)
+
+    async def revised_blocks(self) -> set[str]:
+        """The ids of every block that already has at least one review revision. A polish run
+        skips these, so it continues where a paused or crashed run left off instead of
+        re-reviewing them."""
+
+        def query(conn: sqlite3.Connection) -> set[str]:
+            rows = conn.execute("SELECT DISTINCT block_id FROM revisions")
+            return {row[0] for row in rows}
+
+        return await self._read(query)
+
+    async def revert_revisions(self, job_id: int) -> list[str]:
+        """Restore the blocks revised by job ``job_id`` to their ``old_text`` and delete those
+        revisions. A block is only restored while its current translation still equals the
+        revision's ``new_text`` (a later manual edit is left alone). Returns the restored ids."""
+
+        def select(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+            rows = conn.execute(
+                "SELECT r.block_id, r.old_text, r.new_text FROM revisions r"
+                " WHERE r.job_id = ? AND r.id = ("
+                "   SELECT MAX(id) FROM revisions r2"
+                "   WHERE r2.block_id = r.block_id AND r2.job_id = ?"
+                " )",
+                (job_id, job_id),
+            )
+            return rows.fetchall()
+
+        rows = await self._read(select)
+        stamp = _ts(self.clock())
+
+        def update(conn: sqlite3.Connection) -> list[str]:
+            restored: list[str] = []
+            for block_id, old_text, new_text in rows:
+                cursor = conn.execute(
+                    "UPDATE translations SET text = ?, updated_at = ?"
+                    " WHERE block_id = ? AND status = 'done' AND text = ?",
+                    (old_text, stamp, block_id, new_text),
+                )
+                if cursor.rowcount:
+                    restored.append(block_id)
+            if restored:
+                _text_changed(conn, restored)
+                self._touch(conn, stamp)
+            conn.execute("DELETE FROM revisions WHERE job_id = ?", (job_id,))
+            return restored
+
+        return await self._write(update)
+
+    # ------------------------------------------------------------ verifications (review)
+
+    async def verifiable_blocks(self) -> list[tuple[BlockRecord, str]]:
+        """The ``done`` blocks the review corrected and whose text is still that correction:
+        latest revision exists and the current translation equals its ``new_text``. Returns
+        ``(block, old_text)`` pairs in reading order, one per block, where ``old_text`` is the
+        translation the review pass replaced."""
+
+        def query(conn: sqlite3.Connection) -> list[tuple[BlockRecord, str]]:
+            rows = conn.execute(
+                "SELECT b.id, b.document_idx, d.href, b.seq, b.locator, b.kind, b.source, b.spans,"
+                " b.tokens, t.status, t.text, t.engine, t.model, t.job_id, t.attempts, t.error,"
+                " t.updated_at, r.old_text"
+                " FROM blocks b"
+                " JOIN documents d ON d.idx = b.document_idx"
+                " JOIN translations t ON t.block_id = b.id"
+                " JOIN revisions r ON r.block_id = b.id AND r.id = ("
+                "   SELECT MAX(id) FROM revisions r2 WHERE r2.block_id = b.id"
+                " )"
+                " WHERE t.status = 'done' AND t.text IS NOT NULL AND t.text = r.new_text"
+                " ORDER BY b.document_idx, b.seq",
+            )
+            result: list[tuple[BlockRecord, str]] = []
+            for row in rows:
+                block = _block_record(row)
+                result.append((block, row[17]))
+            return result
+
+        return await self._read(query)
+
+    async def save_verifications(
+        self,
+        results: Mapping[str, tuple[Literal["ok", "flagged"], str, str]],
+        engine: str,
+        model: str | None,
+    ) -> tuple[list[str], list[str]]:
+        """Save one verification per block, only while it is still ``done`` with exactly the
+        translated text that was verified (``text_hash`` matches).
+
+        ``results`` maps ``block id -> (verdict, reason, text_hash)`` where ``text_hash`` is the
+        hash of the translation verified. Returns ``(saved, changed)``: the ids that received a
+        row and the ids whose text changed meanwhile, so they were left unverified."""
+        ids = list(results)
+        stamp = _ts(self.clock())
+
+        def update(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
+            _statuses(conn, ids)
+            saved: list[str] = []
+            changed: list[str] = []
+            for block_id in ids:
+                verdict, reason, text_hash_digest = results[block_id]
+                row: tuple[str | None] | None = conn.execute(
+                    "SELECT text FROM translations WHERE block_id = ? AND status = 'done'",
+                    (block_id,),
+                ).fetchone()
+                if row is None or row[0] is None or text_hash(row[0]) != text_hash_digest:
+                    changed.append(block_id)
+                    continue
+                conn.execute("DELETE FROM verifications WHERE block_id = ?", (block_id,))
+                conn.execute(
+                    "INSERT INTO verifications (block_id, verdict, text_hash, reason,"
+                    " dismissed_at, engine, model, created_at)"
+                    " VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+                    (
+                        block_id,
+                        verdict,
+                        text_hash_digest,
+                        reason.strip()[:500] or "",
+                        engine,
+                        model,
+                        stamp,
+                    ),
+                )
+                saved.append(block_id)
+            if saved:
+                self._touch(conn, stamp)
+            return saved, changed
+
+        return await self._write(update)
+
+    async def verifications_for(self, block_ids: Sequence[str]) -> dict[str, VerificationRecord]:
+        """The current verification of each block, if any (rows without one are left out)."""
+        ids = list(dict.fromkeys(block_ids))
+
+        def query(conn: sqlite3.Connection) -> dict[str, VerificationRecord]:
+            result: dict[str, VerificationRecord] = {}
+            for part in _in_batches(ids):
+                rows = conn.execute(
+                    f"SELECT {_VERIFICATION_COLUMNS} FROM verifications"  # noqa: S608 - constant parts
+                    f" WHERE block_id IN ({_placeholders(len(part))})",
+                    part,
+                )
+                for row in rows:
+                    result[row[0]] = _verification_record(row)
+            return result
+
+        return await self._read(query)
+
+    async def verifications(
+        self,
+        verdict: Literal["ok", "flagged"],
+        offset: int,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Current, non-dismissed verifications of ``verdict`` with block id and document index,
+        in reading order; ``limit`` capped at 500. Returns ``(items, total)``."""
+        if limit > 500:
+            limit = 500
+
+        def query(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], int]:
+            total: int = conn.execute(
+                "SELECT COUNT(*) FROM verifications WHERE verdict = ? AND dismissed_at IS NULL",
+                (verdict,),
+            ).fetchone()[0]  # type: ignore[arg-type]
+            rows = conn.execute(
+                "SELECT v.block_id, b.document_idx FROM verifications v"
+                " JOIN blocks b ON b.id = v.block_id"
+                " WHERE v.verdict = ? AND v.dismissed_at IS NULL"
+                " ORDER BY b.document_idx, b.seq"
+                " LIMIT ? OFFSET ?",
+                (verdict, limit, offset),
+            )
+            items = [{"block_id": row[0], "document_idx": row[1]} for row in rows]
+            return items, total
+
+        return await self._read(query)
+
+    async def dismiss_verification(self, block_id: str) -> bool:
+        """Mark the block's current verification as dismissed (``flagged -> fine``).
+        ``False`` when there is no current verification. Raises :class:`UnknownBlockError`."""
+
+        def update(conn: sqlite3.Connection) -> bool:
+            _statuses(conn, [block_id])
+            row: tuple[str | None] | None = conn.execute(
+                "SELECT dismissed_at FROM verifications WHERE block_id = ?", (block_id,)
+            ).fetchone()
+            if row is None or row[0] is not None:
+                return False
+            stamp = _ts(self.clock())
+            conn.execute(
+                "UPDATE verifications SET dismissed_at = ? WHERE block_id = ?",
+                (stamp, block_id),
+            )
+            self._touch(conn, stamp)
+            return True
+
+        return await self._write(update)
+
+    async def undismiss_verification(self, block_id: str) -> bool:
+        """Clear a verification's dismissal. ``False`` when there was none."""
+
+        def update(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE verifications SET dismissed_at = NULL WHERE block_id = ?"
+                " AND dismissed_at IS NOT NULL",
+                (block_id,),
+            )
+            if cursor.rowcount > 0:
+                self._touch(conn, _ts(self.clock()))
+            return cursor.rowcount > 0
+
+        return await self._write(update)
 
     # ------------------------------------------------------------ embeddings (E17)
 
