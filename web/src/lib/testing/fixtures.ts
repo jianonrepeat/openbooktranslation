@@ -206,6 +206,7 @@ export function block(seq: number, overrides: Partial<BlockOut> = {}, doc = 0): 
     updated_at: '2026-12-04T10:00:00Z',
     findings: [],
     revision: null,
+    verification: null,
     ...overrides,
   }
 }
