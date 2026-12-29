@@ -131,5 +131,6 @@ Also in 0.3.1, from a check of a real translation (*Brodeck*, en→pt-BR): the a
 - A dismissal the user undid can be marked as fine again by a later review pass (the review does not remember the undo).
 - Chapter summaries in the translate context (planned in architecture §4 as "optionally a chapter summary") were not built; the style notes cover the book-wide part.
 - QA is not exposed per job (`GET /jobs/{id}` has no findings counts); the Run screen uses the stage events and the project's totals.
-- Revisions can only be seen, not reverted with one click (the user can edit the block back; Undo works for edits and retranslations).
+- Revisions can be reverted with one click via `POST /api/projects/{slug}/polish/revert`, which restores each block revised by the latest job to its `old_text` and deletes those revisions (a block edited since is left alone).
+- Polish is now a resumable background job: it creates a persisted job row, streams `review.progress` plus `job.*` lifecycle events on `GET .../polish/events`, pauses on rate limit/sign-in or user request, and resumes (skipping blocks this or an earlier run already revised) via `POST /api/projects/{slug}/polish/resume`. A crash leaves the job `interrupted` and the next polish run continues where it left off.
 - The bilingual writer does not split very long blocks or pair sentences; it works per block element.
