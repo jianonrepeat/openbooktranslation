@@ -146,6 +146,7 @@ function block(doc: number, seq: number): BlockOut {
     updated_at: null,
     findings: [],
     revision: null,
+    verification: null,
   }
 }
 

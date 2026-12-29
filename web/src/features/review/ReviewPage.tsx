@@ -9,21 +9,25 @@
  * Blocks load chapter by chapter, a page at a time, as the list scrolls (./reviewStore.ts);
  * rows off screen skip layout (`content-visibility: auto`), so large books stay fast.
  */
-import { Check, ChevronLeft, Loader2, Search, ShieldCheck, X } from 'lucide-react'
+import { Check, ChevronLeft, Loader2, RotateCcw, Search, ShieldCheck, X } from 'lucide-react'
+import { Switch } from '@/components/ui/switch'
 import { motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { useShallow } from 'zustand/react/shallow'
 import { bookPath } from '@/app/routes'
+import { Bar } from '@/components/Motion'
 import { Segmented } from '@/components/Segmented'
 import { Toolbar } from '@/components/Toolbar'
 import { Button } from '@/components/ui/button'
-import { Switch } from '@/components/ui/switch'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useBook } from '@/features/book/useBook'
+import { DoneNotice } from '@/features/translate/Notices'
+import { RunProgress } from '@/features/translate/RunProgress'
 import { getT, useT } from '@/i18n'
-import { api, ApiError, reportError } from '@/lib/api/client'
+import { api, ApiError, reportError, verifyEventsUrl } from '@/lib/api/client'
 import type { BlockOut, DocumentOut, FindingOut, PlaceholderProblem, ProjectOut } from '@/lib/api/types'
 import { shownTitle } from '@/lib/bookTitle'
 import { langName } from '@/lib/format'
@@ -33,7 +37,7 @@ import { BlockRow, type RetranslateRequest, type RowActions } from './BlockRow'
 import { ChapterRail } from './ChapterRail'
 import { Kbd } from './Kbd'
 import { keys } from './keys'
-import { reviewApi } from './reviewApi'
+import { allAttentionBlocks, reviewApi } from './reviewApi'
 import { isComplete, useReviewStore, type ChapterBlocks } from './reviewStore'
 import { useEngineModels } from './useEngineModels'
 
@@ -67,6 +71,7 @@ export function ReviewPage() {
   const ready = useReviewStore((s) => s.slug === book.slug)
   useEffect(() => useReviewStore.getState().open(book.slug), [book.slug])
   const started = book.progress.done + book.progress.edited + book.progress.failed > 0
+  const [verifyDone, setVerifyDone] = useState(false)
   return (
     <>
       <Toolbar
@@ -77,9 +82,9 @@ export function ReviewPage() {
           </Link>
         }
       >
-        {started && ready && <ReviewTools book={book} reload={reload} />}
+        {started && ready && <ReviewTools book={book} reload={reload} onVerifyDone={setVerifyDone} verifyDone={verifyDone} />}
       </Toolbar>
-      {!started ? <NothingToReview book={book} /> : ready ? <Review book={book} reload={reload} /> : null}
+      {!started ? <NothingToReview book={book} /> : ready ? <Review book={book} reload={reload} verifyDone={verifyDone} /> : null}
     </>
   )
 }
@@ -101,15 +106,28 @@ function NothingToReview({ book }: { book: ProjectOut }) {
 
 // ------------------------------------------------------------------ toolbar
 
-function ReviewTools({ book, reload }: { book: ProjectOut; reload: () => Promise<ProjectOut | null> }) {
-  const { filter, query, issues, showChanges } = useReviewStore(
-    useShallow((s) => ({ filter: s.filter, query: s.query, issues: s.issues, showChanges: s.showChanges })),
-  )
+function ReviewTools({
+  book,
+  reload,
+  onVerifyDone,
+  verifyDone,
+}: {
+  book: ProjectOut
+  reload: () => Promise<ProjectOut | null>
+  onVerifyDone: (done: boolean) => void
+  verifyDone: boolean
+}) {
+  const { filter, query, issues, showChanges } = useReviewStore(useShallow((s) => ({ filter: s.filter, query: s.query, issues: s.issues, showChanges: s.showChanges })))
   const [checking, setChecking] = useState(false)
-  const t = useT().review
+  const [working, setWorking] = useState(false)
+  const [verifyProgress, setVerifyProgress] = useState<{ done: number; total: number } | null>(null)
+  const [confirmProgress, setConfirmProgress] = useState<{ done: number; total: number } | null>(null)
+  const [pending, setPending] = useState<{ ids: string[]; edited: number } | null>(null)
+  const { review: t, common } = useT()
   const { setFilter, setQuery, setShowChanges } = useReviewStore.getState()
   const attention = issues ? book.documents.reduce((n, d) => n + chapterIssues(d, issues), 0) : book.progress.failed + book.findings.blocks
   const { edited, failed } = book.progress
+  const running = book.latest_job?.status === 'running'
 
   const runChecks = async () => {
     setChecking(true)
@@ -125,7 +143,161 @@ function ReviewTools({ book, reload }: { book: ProjectOut; reload: () => Promise
     }
   }
 
+  const runBatch = async (ids: string[], force: boolean) => {
+    setWorking(true)
+    const store = useReviewStore.getState()
+    for (const id of ids) store.setBusy(id, true)
+    try {
+      const result = await reviewApi.retranslateAll(book.slug, ids, force)
+      for (const block of result.blocks) store.put(block)
+      const done = ids.length - result.failed.length
+      if (result.failed.length > 0) toast.error(getT().review.batchPartial(done, result.failed.length))
+      else toast.success(getT().review.batchDone(done))
+      void reload()
+    } catch {
+      // The client showed the server's message (rate limit, sign-in, timeout, ...).
+      useReviewStore.getState().reset()
+      void reload()
+    } finally {
+      for (const id of ids) useReviewStore.getState().setBusy(id, false)
+      setWorking(false)
+    }
+  }
+
+  const retranslateAllAttention = async () => {
+    if (running || working) return
+    setWorking(true)
+    try {
+      const blocks = await allAttentionBlocks(book.slug, book.documents, issues)
+      if (blocks.length === 0) {
+        toast(getT().review.batchNothing)
+        void reload()
+        return
+      }
+      const edited = blocks.filter((b) => b.status === 'edited').length
+      if (edited > 0) {
+        setPending({ ids: blocks.map((b) => b.id), edited })
+        return
+      }
+      await runBatch(
+        blocks.map((b) => b.id),
+        false,
+      )
+    } catch {
+      // The client showed the server's message (the listing could not be loaded).
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const verifyAll = async () => {
+    if (running || working) return
+    setWorking(true)
+    setVerifyProgress(null)
+    onVerifyDone(false)
+    let source: EventSource | null = null
+    try {
+      const Source = globalThis.EventSource
+      source = new Source(verifyEventsUrl(book.slug))
+      source.addEventListener('job.progress', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+            data: { done: number; total: number }
+          }
+          setVerifyProgress(envelope.data)
+        } catch {
+          // Ignore malformed progress events.
+        }
+      })
+      const result = await reviewApi.verifyAll(book.slug)
+      const store = useReviewStore.getState()
+      for (const block of result.blocks) store.put(block)
+      const done = result.blocks.length
+      const failed = result.failed.length
+      if (done === 0 && failed === 0) {
+        toast(getT().review.verifyNothing)
+      } else if (failed > 0) {
+        toast.error(getT().review.verifyPartial(done, failed))
+      } else {
+        const flagged = result.blocks.filter((b) => b.verification?.verdict === 'flagged').length
+        toast.success(flagged > 0 ? getT().review.verifyFlagged(done, flagged) : getT().review.verifyDone(done))
+        onVerifyDone(true)
+      }
+      void reload()
+    } catch {
+      // The client showed the server's message.
+      useReviewStore.getState().reset()
+      void reload()
+    } finally {
+      setWorking(false)
+      source?.close()
+      setVerifyProgress(null)
+    }
+  }
+
+  const undoConfirmAll = async () => {
+    if (running || working) return
+    setWorking(true)
+    setConfirmProgress(null)
+    let done = 0
+    let total = 0
+    try {
+      // Load every confirmed block, chapter by chapter, page by page.
+      const docs = book.documents
+      const confirmedBlockIds: string[] = []
+      for (const doc of docs) {
+        let offset = 0
+        for (;;) {
+          const page = await api.blocks(book.slug, doc.idx, {
+            check: 'any',
+            confirmed: true,
+            include_dismissed: true,
+            offset,
+            limit: 500,
+          })
+          for (const b of page.items) {
+            total += 1
+            confirmedBlockIds.push(b.id)
+          }
+          if (page.items.length < 500 || page.items.length === 0) break
+          offset += page.items.length
+        }
+      }
+
+      for (const blockId of confirmedBlockIds) {
+        // Re-fetch the block to get its findings with dismissal info.
+        const b = await api.block(book.slug, blockId)
+        for (const f of b.findings) {
+          if (f.dismissed && f.dismissal?.by === 'review') {
+            try {
+              await reviewApi.undismiss(book.slug, blockId, f.check)
+              done += 1
+            } catch {
+              // The client showed the server's message.
+            }
+            setConfirmProgress({ done, total })
+          }
+        }
+      }
+
+      if (done === 0 && total === 0) {
+        toast(getT().review.confirmNothing)
+      } else if (done < total) {
+        toast.error(getT().review.confirmPartial(done, total - done))
+      } else {
+        toast.success(getT().review.confirmDone(done))
+      }
+      void reload()
+    } catch {
+      useReviewStore.getState().reset()
+      void reload()
+    } finally {
+      setWorking(false)
+      setConfirmProgress(null)
+    }
+  }
   const count = (n: number) => <span className="text-[0.78rem] text-faint tabular">{n}</span>
+  const percent = (done: number, total: number) => Math.floor((done / Math.max(1, total)) * 100)
   const items: { value: ReviewFilter; label: ReactNode }[] = [
     { value: 'all', label: t.filters.all },
     {
@@ -137,6 +309,7 @@ function ReviewTools({ book, reload }: { book: ProjectOut; reload: () => Promise
       ),
     },
     { value: 'corrected', label: t.filters.corrected },
+    { value: 'confirmed', label: t.filters.confirmed },
     {
       value: 'edited',
       label: (
@@ -159,17 +332,6 @@ function ReviewTools({ book, reload }: { book: ProjectOut; reload: () => Promise
   return (
     <>
       <Segmented aria-label={t.show} value={filter} onValueChange={setFilter} items={items} />
-      {showsChanges(filter) && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <label className="ml-1.5 flex cursor-pointer items-center gap-1.5 text-[0.85rem] text-muted-foreground">
-              <Switch size="sm" checked={showChanges} onCheckedChange={setShowChanges} />
-              {t.showChanges}
-            </label>
-          </TooltipTrigger>
-          <TooltipContent>{t.showChangesHint}</TooltipContent>
-        </Tooltip>
-      )}
       <label className="relative ml-1.5 flex items-center">
         <Search className="pointer-events-none absolute left-2 size-3.5 text-faint" />
         <input
@@ -203,6 +365,85 @@ function ReviewTools({ book, reload }: { book: ProjectOut; reload: () => Promise
         </TooltipTrigger>
         <TooltipContent>{t.runChecksHint}</TooltipContent>
       </Tooltip>
+      {filter === 'attention' && attention > 0 && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="sm" onClick={() => void retranslateAllAttention()} disabled={running || working}>
+              {working ? <Loader2 className="animate-spin" /> : <RotateCcw />} {working ? t.retranslatingAll : t.retranslateAll}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t.retranslateAllHint}</TooltipContent>
+        </Tooltip>
+      )}
+      {filter === 'corrected' && (
+        <RunProgress
+          done={verifyProgress?.done ?? 0}
+          total={verifyProgress?.total ?? book.progress.total}
+          status={verifyProgress ? 'running' : verifyDone ? 'done' : 'idle'}
+          pending={verifyProgress !== null ? 'start' : null}
+          onStart={verifyAll}
+          onPause={() => {}}
+          onResume={() => {}}
+          onCancel={() => {}}
+          slug={book.slug}
+          isDone={verifyDone}
+          locked={running || verifyProgress !== null}
+          startLabel={t.verifyAll}
+          label={verifyProgress ? t.verifyProgress(verifyProgress.done, verifyProgress.total) : undefined}
+        />
+      )}
+      {showsChanges(filter) && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Switch size="sm" checked={showChanges} onCheckedChange={setShowChanges} aria-label={t.showChanges} />
+          </TooltipTrigger>
+          {t.showChanges}
+          <TooltipContent>{t.showChangesHint}</TooltipContent>
+        </Tooltip>
+      )}
+      {filter === 'confirmed' && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="sm" onClick={() => void undoConfirmAll()} disabled={running || working}>
+              {working ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+              {working ? t.unconfirmingAll : t.undoConfirmAll}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t.undoConfirmAllHint}</TooltipContent>
+        </Tooltip>
+      )}
+      {confirmProgress && (
+        <div className="mt-2 w-[18rem] flex-col gap-1">
+          <div className="flex justify-between text-[0.78rem] text-faint">
+            <span>{t.confirmDone(confirmProgress.done)}</span>
+            <span>{percent(confirmProgress.done, confirmProgress.total)}%</span>
+          </div>
+          <Bar value={percent(confirmProgress.done, confirmProgress.total)} active={working} tone="primary" />
+        </div>
+      )}
+      <Dialog open={pending != null} onOpenChange={(open) => !open && !working && setPending(null)}>
+        <DialogContent className="sm:max-w-md" showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>{t.batchEditsTitle(pending?.edited ?? 0)}</DialogTitle>
+            <DialogDescription>{t.batchEditsBody}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setPending(null)} disabled={working}>
+              {common.cancel}
+            </Button>
+            <Button
+              onClick={() => {
+                const ids = pending?.ids
+                setPending(null)
+                if (ids) void runBatch(ids, true)
+              }}
+              disabled={working}
+            >
+              {t.replaceEdits}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -217,18 +458,10 @@ interface Group {
   complete: boolean
 }
 
-function Review({ book, reload }: { book: ProjectOut; reload: () => Promise<ProjectOut | null> }) {
+function Review({ book, reload, verifyDone }: { book: ProjectOut; reload: () => Promise<ProjectOut | null>; verifyDone: boolean }) {
   const slug = book.slug
   const { filter, query, chapters, issues, busy, generation, showChanges } = useReviewStore(
-    useShallow((s) => ({
-      filter: s.filter,
-      query: s.query,
-      chapters: s.chapters,
-      issues: s.issues,
-      busy: s.busy,
-      generation: s.generation,
-      showChanges: s.showChanges,
-    })),
+    useShallow((s) => ({ filter: s.filter, query: s.query, chapters: s.chapters, issues: s.issues, busy: s.busy, generation: s.generation, showChanges: s.showChanges })),
   )
   const running = book.latest_job?.status === 'running'
   const engine = useEngineModels(book.engine.id)
@@ -239,13 +472,11 @@ function Review({ book, reload }: { book: ProjectOut; reload: () => Promise<Proj
 
   const [selected, setSelected] = useState<string | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
-  // Corrected paragraphs show their changes when the switch is on (in the filters that have it);
-  // a paragraph's own "Show/Hide changes" overrides that, until the switch or the filter changes.
+  const [askFor, setAskFor] = useState<string | null>(null)
   const allChanges = showChanges && showsChanges(filter)
   const [diffs, setDiffs] = useState<{ all: boolean; shown: Record<string, boolean> }>({ all: allChanges, shown: {} })
   if (diffs.all !== allChanges) setDiffs({ all: allChanges, shown: {} })
   const diffFor = (id: string) => diffs.shown[id] ?? allChanges
-  const [askFor, setAskFor] = useState<string | null>(null)
   const [activeChapter, setActiveChapter] = useState(() => book.documents.find((d) => d.blocks > 0)?.idx ?? 0)
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -410,6 +641,30 @@ function Review({ book, reload }: { book: ProjectOut; reload: () => Promise<Proj
     [slug, changed, undismiss],
   )
 
+  const undismissVerification = useCallback(
+    async (id: string) => {
+      try {
+        changed(await reviewApi.undismissVerification(slug, id))
+      } catch {
+        // The client showed the server's message.
+      }
+    },
+    [slug, changed],
+  )
+
+  const dismissVerification = useCallback(
+    async (id: string) => {
+      try {
+        changed(await reviewApi.dismissVerification(slug, id))
+        const r = getT().review
+        toast(r.verificationMarkedFine, { action: { label: r.undo, onClick: () => void undismissVerification(id) } })
+      } catch {
+        // The client showed the server's message.
+      }
+    },
+    [slug, changed, undismissVerification],
+  )
+
   const actions = useMemo<RowActions>(
     () => ({
       select: (id) => select(id),
@@ -421,8 +676,10 @@ function Review({ book, reload }: { book: ProjectOut; reload: () => Promise<Proj
       diff: (id, show) => setDiffs((d) => ({ ...d, shown: { ...d.shown, [id]: show } })),
       dismiss: (b, f) => void dismiss(b, f),
       undismiss: (b, f) => void undismiss(b, f),
+      verifyDismiss: (id) => void dismissVerification(id),
+      verifyUndismiss: (id) => void undismissVerification(id),
     }),
-    [select, save, retranslate, dismiss, undismiss],
+    [select, save, retranslate, dismiss, undismiss, dismissVerification, undismissVerification],
   )
 
   // Keyboard: J/K or arrows move, Enter edits, ⌥R retranslates, N jumps to the next issue, / searches.
@@ -609,6 +866,7 @@ function Review({ book, reload }: { book: ProjectOut; reload: () => Promise<Proj
           </div>
         </div>
       </div>
+      {verifyDone && <DoneNotice key="done" slug={book.slug} />}
       <footer className="flex h-8 shrink-0 items-center gap-4 border-t border-border/70 px-5 text-[0.8rem] text-faint">
         <span className="tabular" role="status">
           {status}

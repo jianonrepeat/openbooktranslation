@@ -154,8 +154,12 @@ export const useReviewStore = create<ReviewState>()((set, get) => {
       if (!slug) return
       const token = ++issuesToken
       try {
-        const findings = await reviewApi.openFindings(slug, { toast: false })
-        if (token === issuesToken && get().slug === slug) set({ issues: indexFindings(findings) })
+        const [findings, flags] = await Promise.all([
+          reviewApi.openFindings(slug, { toast: false }),
+          reviewApi.flaggedVerifications(slug, {}, { toast: false }),
+        ])
+        const all = [...findings, ...flags.items.map((item) => ({ block_id: item.block_id, document_idx: item.document_idx, dismissed: false }) as const)]
+        if (token === issuesToken && get().slug === slug) set({ issues: indexFindings(all) })
       } catch {
         // The rail falls back to the failed counts; the listing still filters on the server.
       }

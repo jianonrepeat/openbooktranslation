@@ -8,16 +8,26 @@
 import type { BlockOut, CheckFilter, DocumentOut, FindingOut, Severity, TranslationStatus } from '@/lib/api/types'
 import { stripPlaceholders } from './placeholders'
 
-export type ReviewFilter = 'all' | 'attention' | 'corrected' | 'edited' | 'failed'
+export type ReviewFilter = 'all' | 'attention' | 'corrected' | 'edited' | 'failed' | 'confirmed'
 
 /** Findings nobody marked as fine. */
 export function openFindings(block: BlockOut): FindingOut[] {
   return block.findings.filter((f) => !f.dismissed)
 }
 
-/** A block needs attention when it failed or has an open finding. */
+/** A verification flag the person has not marked as fine. */
+export function openVerification(block: BlockOut): boolean {
+  return block.verification?.verdict === 'flagged' && !block.verification.dismissed
+}
+
+/** A finding dismissed by the LLM review pass ("confirmed by the review"). */
+export function reviewConfirmed(block: BlockOut): boolean {
+  return block.findings.some((f) => f.dismissed && f.dismissal?.by === 'review')
+}
+
+/** A block needs attention when it failed, has an open finding or an open verification flag. */
 export function needsAttention(block: BlockOut): boolean {
-  return block.status === 'failed' || openFindings(block).length > 0
+  return block.status === 'failed' || openFindings(block).length > 0 || openVerification(block)
 }
 
 /** The filters where every corrected paragraph can show its changes at once (the "Show changes" switch). */
@@ -37,6 +47,8 @@ export function matchesFilter(block: BlockOut, filter: ReviewFilter): boolean {
       return block.status === 'edited'
     case 'failed':
       return block.status === 'failed'
+    case 'confirmed':
+      return reviewConfirmed(block)
   }
 }
 
@@ -45,6 +57,8 @@ export interface BlockQuery {
   status?: TranslationStatus
   check?: CheckFilter
   revised?: boolean
+  confirmed?: boolean
+  verification?: 'ok' | 'flagged'
 }
 
 export function filterQueries(filter: ReviewFilter): BlockQuery[] {
@@ -52,13 +66,15 @@ export function filterQueries(filter: ReviewFilter): BlockQuery[] {
     case 'all':
       return [{}]
     case 'attention':
-      return [{ check: 'any' }, { status: 'failed' }]
+      return [{ check: 'any' }, { status: 'failed' }, { verification: 'flagged' }]
     case 'corrected':
       return [{ revised: true }]
     case 'edited':
       return [{ status: 'edited' }]
     case 'failed':
       return [{ status: 'failed' }]
+    case 'confirmed':
+      return [{ confirmed: true }]
   }
 }
 
@@ -97,7 +113,7 @@ export function indexFindings(findings: readonly Pick<FindingOut, 'block_id' | '
 export function reindex(index: IssueIndex, block: BlockOut): IssueIndex {
   const ids = index[block.document_idx] ?? []
   const has = ids.includes(block.id)
-  const open = openFindings(block).length > 0
+  const open = openFindings(block).length > 0 || openVerification(block)
   if (has === open) return index
   return { ...index, [block.document_idx]: open ? [...ids, block.id] : ids.filter((id) => id !== block.id) }
 }
@@ -124,6 +140,8 @@ export function chapterMayMatch(doc: Pick<DocumentOut, 'idx' | 'blocks' | 'progr
       return doc.progress.edited > 0
     case 'failed':
       return doc.progress.failed > 0
+    case 'confirmed':
+      return true
   }
 }
 

@@ -197,3 +197,30 @@ test('retranslate a paragraph with a note for the engine', async ({ page }) => {
   expect((await forced).postDataJSON()).toMatchObject({ force: true })
   await expect(row).not.toContainText('Fim.')
 })
+
+test('retranslates every paragraph that needs attention in one batch', async ({ page }) => {
+  await reviewTranslatedBook(page)
+  await page
+    .getByRole('radiogroup', { name: 'Show' })
+    .getByRole('radio', { name: /^Needs attention/ })
+    .click()
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/blocks/retranslate'))
+  await page.getByRole('button', { name: /^Retranslate all/ }).click()
+  const body = (await sent).postDataJSON() as { block_ids: string[]; force: boolean }
+  expect(body.block_ids.length).toBeGreaterThan(0)
+  expect(body.force).toBe(false)
+  await expect(toasts(page).getByText(/^Retranslated \d+ paragraph/)).toBeVisible()
+})
+
+test('verifies every corrected paragraph in one batch', async ({ page }) => {
+  await reviewTranslatedBook(page)
+  await page
+    .getByRole('radiogroup', { name: 'Show' })
+    .getByRole('radio', { name: /^Corrected/ })
+    .click()
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/blocks/verify'))
+  await page.getByRole('button', { name: /^Verify all/ }).click()
+  const body = (await sent).postDataJSON() as { block_ids: string[] }
+  expect(body.block_ids.length).toBeGreaterThan(0)
+  await expect(toasts(page).getByText(/^Verified \d+ paragraph/)).toBeVisible()
+})

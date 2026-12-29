@@ -5,7 +5,7 @@
  * rate limits (with auto-resume) and sign-in. The "Glossary and style" card runs the analysis
  * and opens its sheet (style notes, glossary); "Book settings" opens the inspector sheet.
  */
-import { Loader2, Pause, Play, SlidersHorizontal, Sparkles, Square } from 'lucide-react'
+import { RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
@@ -21,8 +21,8 @@ import { useAnalysis } from '@/features/book/useAnalysis'
 import { useBook } from '@/features/book/useBook'
 import { useGlossary } from '@/features/book/useGlossary'
 import { getT, useT } from '@/i18n'
-import { api } from '@/lib/api/client'
-import type { PipelineConfig, ProjectOut } from '@/lib/api/types'
+import { api, polishEventsUrl } from '@/lib/api/client'
+import type { JobOut, PipelineConfig, ProjectOut } from '@/lib/api/types'
 import { originalAuthors, originalTitle, shownAuthors, shownTitle } from '@/lib/bookTitle'
 import { formatDuration, formatRemaining } from '@/lib/eta'
 import { BOOK_FORMAT_LABEL, formatClock, formatCompact, formatDate, formatNumber, langName } from '@/lib/format'
@@ -35,12 +35,30 @@ import { ActivityFeed, FailedList, QualitySummary } from './ActivityFeed'
 import { AnalysisCard } from './AnalysisCard'
 import { ChapterList } from './ChapterList'
 import { EngineModelSelect } from './EngineModelSelect'
-import { AuthNotice, DoneNotice, FailedNotice, Notice, RateLimitNotice } from './Notices'
+import { RunProgress } from './RunProgress'
+import { reviewApi } from '../review/reviewApi'
+import { AuthNotice, FailedNotice, Notice, RateLimitNotice } from './Notices'
 import { costText, percentOf, percentText, phaseText, runPhase, stageTimes } from './runView'
 import { usePipeline } from './usePipeline'
 import { useTranslateRun, type TranslateRun } from './useTranslateRun'
 
 type Effort = PipelineConfig['engine']['effort']
+
+/** Session-storage keys for polish state, so it survives switching pages within the tab. */
+const polishStorageKey = (slug: string, k: string) => `obt:polish:${k}:${slug}`
+const loadPolishState = (key: string, fallback: unknown): unknown => {
+  try {
+    const raw = sessionStorage.getItem(key)
+    return raw ? JSON.parse(raw) : fallback
+  } catch {
+    return fallback
+  }
+}
+const savePolishState = (key: string, value: unknown) => {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(value))
+  } catch {}
+}
 
 const EFFORTS: Effort[] = ['low', 'medium', 'high']
 
@@ -53,15 +71,210 @@ export function TranslatePage() {
 function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Promise<ProjectOut | null> }) {
   const [inspector, setInspector] = useState(false)
   const [glossaryOpen, setGlossaryOpen] = useState(false)
+
+  /** Persist polish state in sessionStorage so it survives switching pages within the tab. */
+  const [polishProgress, setPolishProgress] = useState<{ done: number; total: number } | null>(
+    () => loadPolishState(polishStorageKey(book.slug, 'progress'), null) as { done: number; total: number } | null,
+  )
+  const [polishDone, setPolishDone] = useState(() => loadPolishState(polishStorageKey(book.slug, 'done'), false) as boolean)
+  const [polishJob, setPolishJob] = useState<JobOut | null>(() => loadPolishState(polishStorageKey(book.slug, 'job'), null) as JobOut | null)
+  const [polishPaused, setPolishPaused] = useState(() => loadPolishState(polishStorageKey(book.slug, 'paused'), false) as boolean)
   const pipeline = usePipeline(book.slug)
   const glossary = useGlossary(book.slug)
   const tt = useT()
   const t = tt.translate
+  useEffect(() => {
+    savePolishState(polishStorageKey(book.slug, 'progress'), polishProgress)
+  }, [polishProgress, book.slug])
+  useEffect(() => {
+    savePolishState(polishStorageKey(book.slug, 'done'), polishDone)
+  }, [polishDone, book.slug])
+  useEffect(() => {
+    savePolishState(polishStorageKey(book.slug, 'job'), polishJob)
+  }, [polishJob, book.slug])
+  useEffect(() => {
+    savePolishState(polishStorageKey(book.slug, 'paused'), polishPaused)
+  }, [polishPaused, book.slug])
 
   /** After the analysis or a save in the Glossary and style sheet: the glossary, style notes and `analyzed_at`. */
   const refresh = async () => {
     const [config] = await Promise.all([api.pipeline(book.slug, { toast: false }).catch(() => null), glossary.reload(), reload()])
     if (config) pipeline.setConfig(config)
+  }
+
+  /** Reconnect to the polish event stream after a page switch so an in-flight or paused
+      polish job doesn't go silent. Only when translation is done and a job is running/paused. */
+  const reconnectSource = useRef<EventSource | null>(null)
+  useEffect(() => {
+    if (!polishJob) return // only ever restore a polish job we already know about
+    if (book.progress.total === 0 || book.progress.done < book.progress.total) return
+    if (reconnectSource.current) return // already streaming polish progress
+    const latest = book.latest_job
+    if (!latest || (latest.status !== 'running' && latest.status !== 'paused')) return
+    ;(async () => {
+      try {
+        const job = await api.job(book.slug, latest.id)
+        setPolishJob(job)
+        setPolishPaused(latest.status === 'paused')
+      } catch {
+        // Swallow: the stream will still surface progress if it connects.
+      }
+      const Source = globalThis.EventSource
+      const source = new Source(polishEventsUrl(book.slug))
+      reconnectSource.current = source
+      source.addEventListener('review.progress', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+            data: { done: number; total: number }
+          }
+          setPolishProgress(envelope.data)
+        } catch {
+          // Ignore malformed progress events.
+        }
+      })
+      source.addEventListener('job.paused', () => setPolishPaused(true))
+      source.addEventListener('job.resumed', () => setPolishPaused(false))
+      source.addEventListener('job.completed', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+            data: { revised: string[]; discarded: string[] }
+          }
+          source.close()
+          reconnectSource.current = null
+          setPolishJob(null)
+          setPolishPaused(false)
+          setPolishProgress(null)
+          const done = envelope.data.revised.length
+          const failed = envelope.data.discarded.length
+          if (done === 0 && failed === 0) {
+            toast(getT().review.polishNothing)
+          } else if (failed > 0) {
+            toast.error(getT().review.polishPartial(done, failed))
+          } else {
+            toast.success(getT().review.polishDone(done))
+            setPolishDone(true)
+          }
+          void reload()
+        } catch {
+          void reload()
+        }
+      })
+      source.addEventListener('job.failed', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as { data: { error?: string } }
+          toast.error(envelope.data.error ?? getT().review.polishFailed)
+        } catch {
+          toast.error(getT().review.polishFailed)
+        }
+        source.close()
+        reconnectSource.current = null
+        setPolishJob(null)
+        setPolishPaused(false)
+        setPolishProgress(null)
+        void reload()
+      })
+    })()
+    return () => {
+      reconnectSource.current?.close()
+      reconnectSource.current = null
+    }
+  }, [book, reload, polishJob])
+
+  const polishPause = async () => {
+    if (!polishJob) return
+    await api.pauseJob(book.slug, polishJob.id)
+    setPolishPaused(true)
+  }
+
+  const polishResume = async () => {
+    await reviewApi.polishResume(book.slug)
+    setPolishPaused(false)
+  }
+  const polishCancel = async () => {
+    if (!polishJob) return
+    await api.cancelJob(book.slug, polishJob.id)
+    setPolishJob(null)
+    setPolishPaused(false)
+    setPolishProgress(null)
+  }
+
+  const polishRevert = async () => {
+    await reviewApi.polishRevert(book.slug)
+    setPolishJob(null)
+    setPolishPaused(false)
+    setPolishProgress(null)
+    setPolishDone(false)
+    void reload()
+  }
+
+  const polishAll = async () => {
+    const overall = book.progress
+    if (overall.pending + overall.in_progress > 0) return
+    setPolishProgress(null)
+    setPolishDone(false)
+    setPolishPaused(false)
+    setPolishJob(null)
+    try {
+      const job = await reviewApi.polishAll(book.slug)
+      setPolishJob(job)
+      const Source = globalThis.EventSource
+      reconnectSource.current = new Source(polishEventsUrl(book.slug))
+      const source = reconnectSource.current
+      source.addEventListener('review.progress', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+            data: { done: number; total: number }
+          }
+          setPolishProgress(envelope.data)
+        } catch {
+          // Ignore malformed progress events.
+        }
+      })
+      source.addEventListener('job.paused', () => setPolishPaused(true))
+      source.addEventListener('job.resumed', () => setPolishPaused(false))
+      source.addEventListener('job.completed', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+            data: { revised: string[]; discarded: string[] }
+          }
+          source.close()
+          reconnectSource.current = null
+          setPolishJob(null)
+          setPolishPaused(false)
+          setPolishProgress(null)
+          const done = envelope.data.revised.length
+          const failed = envelope.data.discarded.length
+          if (done === 0 && failed === 0) {
+            toast(getT().review.polishNothing)
+          } else if (failed > 0) {
+            toast.error(getT().review.polishPartial(done, failed))
+          } else {
+            toast.success(getT().review.polishDone(done))
+            setPolishDone(true)
+          }
+          void reload()
+        } catch {
+          void reload()
+        }
+      })
+      source.addEventListener('job.failed', (event) => {
+        try {
+          const envelope = JSON.parse((event as MessageEvent<string>).data) as { data: { error?: string } }
+          toast.error(envelope.data.error ?? getT().review.polishFailed)
+        } catch {
+          toast.error(getT().review.polishFailed)
+        }
+        source.close()
+        reconnectSource.current = null
+        setPolishJob(null)
+        setPolishPaused(false)
+        setPolishProgress(null)
+        void reload()
+      })
+    } catch {
+      // The client showed the server's message.
+      void reload()
+    }
   }
   const analysis = useAnalysis(book, refresh)
   const run = useTranslateRun(book, reload, analysis.running)
@@ -106,7 +319,6 @@ function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Pro
             jobRunning={run.jobRunning}
             onEdit={() => setGlossaryOpen(true)}
           />
-          <ProgressPanel book={book} run={run} />
           <div className="mt-10 grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
             <ChapterList book={book} running={run.state.running} />
             <div className="space-y-8 lg:sticky lg:top-4 lg:self-start">
@@ -133,6 +345,19 @@ function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Pro
         analysis={analysis}
         jobRunning={run.jobRunning}
         onSaved={() => void refresh()}
+      />
+      <ProgressPanel
+        book={book}
+        run={run}
+        polishDone={polishDone}
+        polishProgress={polishProgress}
+        polishJob={polishJob}
+        polishPaused={polishPaused}
+        polishAll={polishAll}
+        polishPause={polishPause}
+        polishResume={polishResume}
+        polishCancel={polishCancel}
+        polishRevert={polishRevert}
       />
     </>
   )
@@ -188,7 +413,6 @@ function Header({
   const supportsEffort = engine?.capabilities.supports_effort ?? true
   const status = run.job?.status ?? null
   const locked = status === 'running' || !config || pipeline.saving
-  const pct = percentOf(run.overall)
 
   return (
     <div className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-8">
@@ -240,60 +464,8 @@ function Header({
             </TooltipTrigger>
             <TooltipContent>{supportsEffort ? t.effortHint : t.noEffort(engine?.display_name ?? t.thisEngine)}</TooltipContent>
           </Tooltip>
-          <Controls run={run} pct={pct} />
         </div>
       </div>
-    </div>
-  )
-}
-
-function Controls({ run, pct }: { run: TranslateRun; pct: number }) {
-  const t = useT().translate
-  const status = run.job?.status ?? null
-  const { controls, pending } = run
-  const active = status === 'running' || status === 'paused'
-  const spin = (action: string) => (pending === action ? <Loader2 className="animate-spin" /> : null)
-  // While the analysis runs, the button that is off says why.
-  const waits = (button: ReactNode) =>
-    run.analyzing ? (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span>{button}</span>
-        </TooltipTrigger>
-        <TooltipContent>{t.waitsForAnalysis}</TooltipContent>
-      </Tooltip>
-    ) : (
-      button
-    )
-  return (
-    <div className="ml-auto flex items-center gap-2">
-      {active && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" disabled={!controls.cancel} onClick={run.cancel}>
-              {spin('cancel') ?? <Square className="size-3.5" />} {t.stop}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t.stopHint}</TooltipContent>
-        </Tooltip>
-      )}
-      {status === 'running' ? (
-        <Button variant="secondary" className="min-w-28" disabled={!controls.pause} onClick={run.pause}>
-          {spin('pause') ?? <Pause />} {t.pause}
-        </Button>
-      ) : status === 'paused' ? (
-        waits(
-          <Button className="min-w-28" disabled={!controls.resume} onClick={run.resume}>
-            {spin('resume') ?? <Play />} {t.resume}
-          </Button>,
-        )
-      ) : run.remaining > 0 || run.overall.total === 0 ? (
-        waits(
-          <Button className="min-w-36" disabled={!controls.start} onClick={() => void run.start()}>
-            {spin('start') ?? <Play />} {pct > 0 ? t.continueTranslation : t.startTranslation}
-          </Button>,
-        )
-      ) : null}
     </div>
   )
 }
@@ -307,7 +479,31 @@ function Fact({ term, children }: { term: string; children: ReactNode }) {
   )
 }
 
-function ProgressPanel({ book, run }: { book: ProjectOut; run: TranslateRun }) {
+function ProgressPanel({
+  book,
+  run,
+  polishDone,
+  polishProgress,
+  polishJob,
+  polishPaused,
+  polishAll,
+  polishPause,
+  polishResume,
+  polishCancel,
+  polishRevert,
+}: {
+  book: ProjectOut
+  run: TranslateRun
+  polishDone: boolean
+  polishProgress: { done: number; total: number } | null
+  polishJob: JobOut | null
+  polishPaused: boolean
+  polishAll: () => void
+  polishPause: () => void
+  polishResume: () => void
+  polishCancel: () => void
+  polishRevert: () => void
+}) {
   // Also re-renders the status line, the time left and the cost in the current language.
   const t = useT().translate
   const now = useNow(1000)
@@ -323,6 +519,7 @@ function ProgressPanel({ book, run }: { book: ProjectOut; run: TranslateRun }) {
   const usage = book.usage
   const reconnecting = !state.closed && !state.connected && state.reconnects > 0
   const { review } = run
+  const rt = useT().review
   // The review runs: its own line below has the time left and the speed.
   const reviewing = review !== null && review.status !== 'done'
   // A review from an earlier run shows only once the whole book is translated again.
@@ -383,7 +580,6 @@ function ProgressPanel({ book, run }: { book: ProjectOut; run: TranslateRun }) {
         {!running && !paused && phase !== 'starting' && book.progress.failed > 0 && (
           <FailedNotice key="failed" slug={book.slug} failed={book.progress.failed} onRetry={() => void run.start()} disabled={!run.controls.start} />
         )}
-        {phase === 'done' && book.progress.failed === 0 && <DoneNotice key="done" slug={book.slug} />}
       </AnimatePresence>
 
       {/* One row on the last baseline: the big number, the two lines beside it (the second one
@@ -413,9 +609,39 @@ function ProgressPanel({ book, run }: { book: ProjectOut; run: TranslateRun }) {
         )}
       </div>
 
-      <div role="progressbar" aria-label={t.bookTranslated} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(pct)} className="mt-5">
-        <Bar value={pct} active={running && !reviewing} className="h-1.5" />
-      </div>
+      <RunProgress
+        done={polishProgress?.done ?? overall.done}
+        total={polishProgress?.total ?? overall.total}
+        status={
+          polishJob
+            ? polishPaused
+              ? 'paused'
+              : 'running'
+            : phase === 'running'
+              ? 'running'
+              : phase === 'paused' || phase === 'rate_limited' || phase === 'auth_required'
+                ? 'paused'
+                : phase === 'job_failed'
+                  ? 'failed'
+                  : 'idle'
+        }
+        pending={run.pending as 'start' | 'pause' | 'resume' | 'cancel' | null}
+        onStart={phase === 'done' && !polishJob ? polishAll : run.start}
+        onPause={polishJob ? polishPause : run.pause}
+        onResume={polishJob ? polishResume : run.resume}
+        onCancel={polishJob ? polishCancel : run.cancel}
+        slug={book.slug}
+        isDone={polishJob ? polishDone : phase === 'done' && book.progress.failed === 0}
+        locked={run.analyzing || polishJob !== null}
+        showLabel={false}
+        label={polishProgress ? rt.verifyProgress(polishProgress.done, polishProgress.total) : undefined}
+        startLabel={phase === 'done' && !polishJob ? rt.polishAll : undefined}
+      />
+      {polishDone && (
+        <Button variant="outline" size="sm" onClick={polishRevert} disabled={polishJob !== null}>
+          <RefreshCw /> {rt.polishRevert}
+        </Button>
+      )}
 
       {showReview && <ReviewProgress review={review} running={running} paused={paused} now={now} />}
 

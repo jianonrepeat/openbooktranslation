@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useLocale } from '@/i18n'
 import type { BlockOut, ProjectOut } from '@/lib/api/types'
 import { mockApi, renderApp, resetStores } from '@/lib/testing/app'
-import { block, counts, finding, jsonResponse, project, summary } from '@/lib/testing/fixtures'
+import { MockEventSource } from '@/lib/testing/mockEventSource'
+import { block, counts, finding, job, jsonResponse, project, summary } from '@/lib/testing/fixtures'
 import { useReviewStore } from './reviewStore'
 
 /** IntersectionObserver for jsdom: the test says which placeholder comes into view. */
@@ -103,6 +104,7 @@ function serve(extra: Record<string, unknown> = {}) {
     [`GET ${BASE}/documents/0/blocks`]: listBlocks,
     [`GET ${BASE}/documents/1/blocks`]: listBlocks,
     [`GET ${BASE}/findings`]: allFindings,
+    [`GET ${BASE}/verifications`]: () => ({ items: [], total: 0, offset: 0, limit: 500 }),
     'GET /api/engines': [{ id: 'fake', display_name: 'Fake engine', subscription_based: false, setup_hint: '', capabilities: {} }],
     'GET /api/engines/fake/models': {
       engine: 'fake',
@@ -132,6 +134,8 @@ beforeEach(() => {
   resetStores()
   FakeObserver.all = []
   vi.stubGlobal('IntersectionObserver', FakeObserver)
+  vi.stubGlobal('EventSource', MockEventSource)
+  MockEventSource.reset()
   stored = {
     0: [
       block(0),
@@ -481,6 +485,270 @@ describe('Review', () => {
     expect(await body(server.calls(`POST ${BASE}/blocks/0001-00001/retranslate`)[0])).toEqual({ force: true, note: null, model: null })
   })
 
+  it('retranslates every paragraph that needs attention in one batch', async () => {
+    const server = serve({
+      [`POST ${BASE}/blocks/retranslate`]: () => ({
+        blocks: [
+          put({ ...find('0000-00001'), status: 'done', findings: [] }),
+          put({ ...find('0000-00002'), status: 'done', translation: 'A ⟦1⟧raposa⟦/1⟧ correu 2.', error: null }),
+        ],
+        failed: [],
+        error: null,
+        job: job({ status: 'completed' }),
+      }),
+    })
+    const { user } = await openReview()
+    expect(screen.queryByRole('button', { name: /Retranslate all/ })).toBeNull()
+
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+    reach(0)
+    await waitFor(() => expect(paragraph('0000-00002')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: /^Retranslate all/ }))
+
+    await waitFor(() => expect(server.calls(`POST ${BASE}/blocks/retranslate`)).toHaveLength(1))
+    expect(await body(server.calls(`POST ${BASE}/blocks/retranslate`)[0])).toEqual({
+      block_ids: ['0000-00001', '0000-00002'],
+      force: false,
+    })
+    expect(await screen.findByText('Retranslated 2 paragraphs.')).toBeInTheDocument()
+    expect(await screen.findByText('Nothing needs attention')).toBeInTheDocument()
+  })
+
+  it('shows the Verify all button only on the Corrected filter', async () => {
+    const server = serve({})
+    const { user } = await openReview()
+    expect(screen.queryByRole('button', { name: /Verify all/ })).toBeNull()
+
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+    expect(screen.queryByRole('button', { name: /Verify all/ })).toBeNull()
+
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+    expect(screen.getByRole('button', { name: /Verify all/ })).toBeInTheDocument()
+    expect(server.calls(`POST ${BASE}/blocks/verify`)).toHaveLength(0)
+  })
+
+  it('verifies every corrected paragraph in one batch', async () => {
+    put({
+      ...find('0000-00001'),
+      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+    })
+    put({
+      ...find('0000-00002'),
+      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+    })
+    const server = serve({
+      [`POST ${BASE}/blocks/verify`]: () => ({
+        blocks: [
+          put({
+            ...find('0000-00001'),
+            verification: { verdict: 'ok', reason: '', dismissed: false, dismissed_at: null, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z' },
+          }),
+          put({
+            ...find('0000-00002'),
+            verification: {
+              verdict: 'flagged',
+              reason: 'muito literal',
+              dismissed: false,
+              dismissed_at: null,
+              engine: 'fake',
+              model: 'm',
+              created_at: '2026-12-04T10:00:00Z',
+            },
+          }),
+        ],
+        failed: [],
+        error: null,
+      }),
+    })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+    await user.click(screen.getByRole('button', { name: /^Verify all/ }))
+
+    await waitFor(() => expect(server.calls(`POST ${BASE}/blocks/verify`)).toHaveLength(1))
+    expect(await screen.findByText('Verified 2 paragraphs: 1 flagged.')).toBeInTheDocument()
+  })
+
+  it('shows verify progress while the engine checks each corrected paragraph', async () => {
+    put({
+      ...find('0000-00001'),
+      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+    })
+    put({
+      ...find('0000-00002'),
+      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+    })
+    let resolveVerify = () => {}
+    const server = serve({
+      [`POST ${BASE}/blocks/verify`]: () =>
+        new Promise((resolve) => {
+          resolveVerify = () => resolve({ blocks: [], failed: [], error: null })
+        }),
+    })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+    await user.click(screen.getByRole('button', { name: /^Verify all/ }))
+
+    await waitFor(() => expect(server.calls(`POST ${BASE}/blocks/verify`)).toHaveLength(1))
+
+    const source = MockEventSource.last
+    act(() => {
+      source.emit('job.progress', {
+        seq: 1,
+        type: 'job.progress',
+        project: SLUG,
+        job_id: null,
+        at: '2026-12-04T10:00:00Z',
+        data: { done: 1, total: 2 },
+      })
+    })
+    expect(await screen.findByText('1 of 2 paragraph')).toBeInTheDocument()
+    expect(screen.getByText('50%')).toBeInTheDocument()
+
+    act(() => {
+      source.emit('job.progress', {
+        seq: 2,
+        type: 'job.progress',
+        project: SLUG,
+        job_id: null,
+        at: '2026-12-04T10:00:01Z',
+        data: { done: 2, total: 2 },
+      })
+    })
+    expect(await screen.findByText('2 of 2 paragraphs')).toBeInTheDocument()
+    expect(screen.getByText('100%')).toBeInTheDocument()
+
+    resolveVerify()
+    await waitFor(() => expect(screen.queryByText('1 of 2 paragraphs')).not.toBeInTheDocument())
+    expect(await screen.findByText('No corrected paragraphs to verify.')).toBeInTheDocument()
+  })
+
+  it('tells the person when there is nothing to verify', async () => {
+    const server = serve({
+      [`POST ${BASE}/blocks/verify`]: () => ({ blocks: [], failed: [], error: null }),
+    })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+    await user.click(screen.getByRole('button', { name: /^Verify all/ }))
+
+    await waitFor(() => expect(server.calls(`POST ${BASE}/blocks/verify`)).toHaveLength(1))
+    expect(await screen.findByText('No corrected paragraphs to verify.')).toBeInTheDocument()
+  })
+
+  it('reports a partial verify failure and refreshes the book', async () => {
+    stored[0][1] = put({
+      ...find('0000-00001'),
+      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+    })
+    const server = serve({
+      [`POST ${BASE}/blocks/verify`]: () => ({
+        blocks: [
+          put({
+            ...find('0000-00001'),
+            verification: { verdict: 'ok', reason: '', dismissed: false, dismissed_at: null, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z' },
+          }),
+        ],
+        failed: ['0000-00002'],
+        error: 'down',
+      }),
+    })
+    const { user } = await openReview()
+    const before = server.calls(`GET ${BASE}`).length
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+    await user.click(screen.getByRole('button', { name: /^Verify all/ }))
+
+    expect(await screen.findByText('Verified 1 paragraph; 1 could not be verified.')).toBeInTheDocument()
+    await waitFor(() => expect(server.calls(`GET ${BASE}`).length).toBe(before + 1))
+  })
+
+  it('disables the verify button while a job is running', async () => {
+    serve({ [`GET ${BASE}`]: { ...book(), latest_job: job({ status: 'running' }) } })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Corrected/ }))
+
+    expect(screen.getByRole('button', { name: /^Verify all/ })).toBeDisabled()
+  })
+
+  it('retranslates the whole book ignoring the search, and asks before replacing edits', async () => {
+    stored[1][1] = block(1, { status: 'edited', findings: [finding('0001-00001')] }, 1)
+    const server = serve({
+      [`POST ${BASE}/blocks/retranslate`]: () => ({
+        blocks: [
+          put({ ...find('0000-00001'), findings: [] }),
+          put({ ...find('0000-00002'), status: 'done' }),
+          put({ ...find('0001-00001'), status: 'done', findings: [] }),
+        ],
+        failed: [],
+        error: null,
+        job: job({ status: 'completed' }),
+      }),
+    })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+    await user.type(screen.getByRole('searchbox', { name: 'Search the text' }), 'nothing matches this')
+    await user.click(screen.getByRole('button', { name: /^Retranslate all/ }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Replace 1 edited paragraph?' })
+    expect(within(dialog).getByText('Retranslating them replaces your edits.')).toBeInTheDocument()
+    expect(server.calls(`POST ${BASE}/blocks/retranslate`)).toHaveLength(0)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Replace 1 edited paragraph?' })).toBeNull())
+    expect(server.calls(`POST ${BASE}/blocks/retranslate`)).toHaveLength(0)
+
+    await user.click(screen.getByRole('button', { name: /^Retranslate all/ }))
+    const again = await screen.findByRole('dialog', { name: 'Replace 1 edited paragraph?' })
+    await user.click(within(again).getByRole('button', { name: 'Replace and retranslate' }))
+    await waitFor(() => expect(server.calls(`POST ${BASE}/blocks/retranslate`)).toHaveLength(1))
+    expect(await body(server.calls(`POST ${BASE}/blocks/retranslate`)[0])).toEqual({
+      block_ids: ['0000-00001', '0000-00002', '0001-00001'],
+      force: true,
+    })
+  })
+
+  it('reports a partial batch failure and refreshes the book', async () => {
+    const server = serve({
+      [`POST ${BASE}/blocks/retranslate`]: () => ({
+        blocks: [put({ ...find('0000-00001'), findings: [] }), put({ ...find('0000-00002'), status: 'failed', error: 'down' })],
+        failed: ['0000-00002'],
+        error: 'down',
+        job: job({ status: 'completed' }),
+      }),
+    })
+    const { user } = await openReview()
+    const before = server.calls(`GET ${BASE}`).length
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+    await user.click(screen.getByRole('button', { name: /^Retranslate all/ }))
+
+    expect(await screen.findByText('Retranslated 1 paragraph; 1 failed.')).toBeInTheDocument()
+    await waitFor(() => expect(server.calls(`GET ${BASE}`).length).toBe(before + 1))
+  })
+
+  it('reports when a stale attention count has nothing left to retranslate', async () => {
+    const emptyAttention = (request: Request) => {
+      const q = query(request)
+      if (q.check || q.status || q.verification) return { items: [], total: 0, offset: 0, limit: 500 }
+      return listBlocks(request)
+    }
+    const server = serve({
+      [`GET ${BASE}/documents/0/blocks`]: emptyAttention,
+      [`GET ${BASE}/documents/1/blocks`]: emptyAttention,
+    })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+    await user.click(screen.getByRole('button', { name: /^Retranslate all/ }))
+
+    expect(await screen.findByText('Nothing needs attention now.')).toBeInTheDocument()
+    expect(server.calls(`POST ${BASE}/blocks/retranslate`)).toHaveLength(0)
+  })
+
+  it('disables the batch button while a job is running', async () => {
+    serve({ [`GET ${BASE}`]: { ...book(), latest_job: job({ status: 'running' }) } })
+    const { user } = await openReview()
+    await user.click(screen.getByRole('radio', { name: /Needs attention/ }))
+
+    expect(screen.getByRole('button', { name: /^Retranslate all/ })).toBeDisabled()
+  })
+
   it('filters on the server, searches, shows corrections as a diff and runs the checks', async () => {
     const server = serve({
       [`POST ${BASE}/qa`]: () => ({ checked: 9, findings: 2, flagged: 1, summary: { total: 2, blocks: 1, by_check: {}, by_severity: {} } }),
@@ -554,9 +822,9 @@ describe('Review', () => {
     // The other correction has nothing left to flag.
     expect(paragraph('0001-00002')).toHaveTextContent('Corrected')
     expect(paragraph('0001-00002')).not.toHaveTextContent('still flagged')
-    expect(paragraph('0001-00003')).toHaveTextContent('Corrected, still flagged')
+    expect(paragraph('0001-00003')).toHaveTextContent('Corrected by the review, still flagged')
     await user.click(paragraph('0001-00003'))
-    expect(await within(paragraph('0001-00003')).findByText('Corrected by the review, but the checks still flag it')).toBeInTheDocument()
+    expect(await within(paragraph('0001-00003')).findByText('Corrected by the review, still flagged')).toBeInTheDocument()
 
     // "Needs attention" shows what the review changed too, without opening the paragraph.
     await user.click(screen.getByRole('radio', { name: /Needs attention/ }))

@@ -44,6 +44,9 @@ export interface RowActions {
   diff: (id: string, show: boolean) => void
   dismiss: (b: BlockOut, f: FindingOut) => void
   undismiss: (b: BlockOut, f: FindingOut) => void
+  /** Mark or unmark the block's verification flag as fine. */
+  verifyDismiss: (id: string) => void
+  verifyUndismiss: (id: string) => void
 }
 
 interface RowProps {
@@ -148,7 +151,8 @@ function Tags({ b, findings }: { b: BlockOut; findings: FindingOut[] }) {
   if (b.revision)
     tags.push(
       <span key="rev" className="text-muted-foreground">
-        <Sparkles /> {findings.length > 0 ? t.correctedFlagged : t.corrected}
+        <Sparkles />
+        {findings.length > 0 ? t.correctedByReviewFlagged : t.correctedByReview}
       </span>,
     )
   if (b.findings.some((f) => f.dismissed && f.dismissal?.by === 'review'))
@@ -161,6 +165,18 @@ function Tags({ b, findings }: { b: BlockOut; findings: FindingOut[] }) {
     tags.push(
       <span key="edit" className="text-primary">
         <PenLine /> {t.edited}
+      </span>,
+    )
+  if (b.verification?.verdict === 'ok' && !b.verification.dismissed)
+    tags.push(
+      <span key="verify-ok" className="text-muted-foreground">
+        <Check /> {t.verifiedByLLM}
+      </span>,
+    )
+  if (b.verification?.verdict === 'flagged' && !b.verification.dismissed)
+    tags.push(
+      <span key="verify-flag" className="text-warn">
+        <AlertTriangle /> {t.flaggedByVerification}
       </span>,
     )
   if (tags.length === 0) return null
@@ -234,6 +250,45 @@ function Details(props: RowProps & { findings: FindingOut[] }) {
           }
         >
           {formatRelative(b.revision.created_at)}
+        </Note>
+      )}
+      {b.verification && (
+        <Note
+          icon={
+            b.verification.verdict === 'ok' ? (
+              <Check className="text-muted-foreground" />
+            ) : b.verification.dismissed ? (
+              <Check className="text-faint" />
+            ) : (
+              <AlertTriangle className="text-warn" />
+            )
+          }
+          label={
+            b.verification.dismissed ? messages.review.verificationMarkedFine : b.verification.verdict === 'ok' ? t.verifiedByLLM : t.flaggedByVerification
+          }
+          muted={b.verification.dismissed}
+          action={
+            b.verification.verdict === 'flagged' && !b.verification.dismissed ? (
+              <Button variant="ghost" size="xs" onClick={() => actions.verifyDismiss(b.id)}>
+                {t.markAsFine}
+              </Button>
+            ) : b.verification.dismissed ? (
+              <Button variant="ghost" size="xs" onClick={() => actions.verifyUndismiss(b.id)}>
+                {messages.review.undo}
+              </Button>
+            ) : null
+          }
+        >
+          {b.verification.reason && <span className="mt-0.5 block italic text-foreground/80">{b.verification.reason}</span>}
+          <span className="mt-0.5 block text-[0.8rem] text-faint">
+            {[
+              b.verification.engine && engine.engineName(b.verification.engine),
+              b.verification.model && engine.modelName(b.verification.model),
+              formatRelative(b.verification.created_at),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
         </Note>
       )}
       {b.status === 'edited' && (

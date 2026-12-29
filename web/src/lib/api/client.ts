@@ -143,6 +143,8 @@ export const api = {
       status?: TranslationStatus | null
       check?: CheckFilter | null
       revised?: boolean | null
+      confirmed?: boolean | null
+      include_dismissed?: boolean
       offset?: number
       limit?: number
     } = {},
@@ -225,3 +227,9 @@ export const sourceUrl = (slug: string) => `/api/projects/${enc(slug)}/source`
 
 /** URL of a job's event stream. */
 export const eventsUrl = (slug: string, jobId: number) => `/api/projects/${enc(slug)}/jobs/${jobId}/events`
+
+/** URL of a project's verify-all progress event stream. */
+export const verifyEventsUrl = (slug: string) => `/api/projects/${enc(slug)}/verify/events`
+
+/** URL of a project's polish progress event stream. */
+export const polishEventsUrl = (slug: string) => `/api/projects/${enc(slug)}/polish/events`
