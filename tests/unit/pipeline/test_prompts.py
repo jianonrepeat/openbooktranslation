@@ -116,6 +116,103 @@ class TestFilterGlossary:
             GLOSSARY[3],
         ]
 
+    def test_longer_term_wins_over_nested_shorter_term(self) -> None:
+        # "raising range" nests inside "check-raising range" but means something
+        # different: only the longer, more specific term should be reported.
+        entries = [
+            GlossaryEntry(term="raising range", translation="range de relance"),
+            GlossaryEntry(term="check-raising range", translation="range de check-relance"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["check-raising range"])] == [
+            "check-raising range",
+        ]
+
+    def test_nested_term_kept_when_it_also_occurs_standalone(self) -> None:
+        entries = [
+            GlossaryEntry(term="raising range", translation="range de relance"),
+            GlossaryEntry(term="check-raising range", translation="range de check-relance"),
+        ]
+        assert [
+            e.term for e in filter_glossary(entries, ["raising range and check-raising range"])
+        ] == [
+            "raising range",
+            "check-raising range",
+        ]
+
+    def test_hyphenated_vs_spaced_phrase_are_independent(self) -> None:
+        # "in position" (space) and "in-position" (hyphen) differ in separator,
+        # so neither matches inside the other.
+        entries = [
+            GlossaryEntry(term="in position", translation="em posição"),
+            GlossaryEntry(term="in-position", translation="em-position"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["in position"])] == [
+            "in position",
+        ]
+        assert [e.term for e in filter_glossary(entries, ["in-position"])] == [
+            "in-position",
+        ]
+
+    def test_singular_term_does_not_match_plural(self) -> None:
+        # Whole-word trailing boundary protects "value bet" from matching
+        # inside "value bets", and vice versa.
+        entries = [
+            GlossaryEntry(term="value bet", translation="aposta de valor"),
+            GlossaryEntry(term="value bets", translation="apostas de valor"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["value bet"])] == [
+            "value bet",
+        ]
+        assert [e.term for e in filter_glossary(entries, ["value bets"])] == [
+            "value bets",
+        ]
+        assert [e.term for e in filter_glossary(entries, ["value bet and value bets"])] == [
+            "value bet",
+            "value bets",
+        ]
+
+    def test_marginal_hand_singular_vs_plural(self) -> None:
+        entries = [
+            GlossaryEntry(term="marginal hand", translation="mão marginal"),
+            GlossaryEntry(term="marginal hands", translation="mãos marginais"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["marginal hand"])] == [
+            "marginal hand",
+        ]
+        assert [e.term for e in filter_glossary(entries, ["marginal hands"])] == [
+            "marginal hands",
+        ]
+
+    def test_raise_does_not_match_raising(self) -> None:
+        # "raise" is followed by a word char ("i") inside "raising", so the
+        # trailing whole-word boundary blocks the match.
+        entries = [
+            GlossaryEntry(term="raise", translation="aposta"),
+            GlossaryEntry(term="raising", translation="relance"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["raising"])] == ["raising"]
+
+    def test_short_term_contained_in_longer_is_dropped(self) -> None:
+        # "raise" nests inside "check-raise" (hyphen is a non-word boundary);
+        # only the longer, more specific term is reported.
+        entries = [
+            GlossaryEntry(term="raise", translation="aposta"),
+            GlossaryEntry(term="check-raise", translation="check-aposta"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["check-raise"])] == [
+            "check-raise",
+        ]
+
+    def test_three_level_nesting_keeps_only_longest(self) -> None:
+        entries = [
+            GlossaryEntry(term="bet", translation="aposta"),
+            GlossaryEntry(term="value bet", translation="aposta de valor"),
+            GlossaryEntry(term="value bet sizing", translation="aposta de valor dimensionada"),
+        ]
+        assert [e.term for e in filter_glossary(entries, ["value bet sizing"])] == [
+            "value bet sizing",
+        ]
+
 
 def test_glossary_is_trimmed_to_keep_the_prompt_small(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

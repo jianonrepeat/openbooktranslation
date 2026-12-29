@@ -63,6 +63,75 @@ def test_entries_without_a_rendering_are_ignored() -> None:
     assert check_glossary(item("Kept it.", "Guardou."), context()) == []
 
 
+def test_nested_shorter_term_is_not_flagged_when_only_longer_appears() -> None:
+    # "check-raising range" and "raising range" differ in meaning: the shorter
+    # must not raise a "needs attention" finding when only the longer phrase
+    # occurs in the source.
+    glossary = [
+        GlossaryEntry(term="raising range", translation="range de relance"),
+        GlossaryEntry(term="check-raising range", translation="range de check-relance"),
+    ]
+    text = item(
+        "My check-raising range is tight.",
+        "Minha range de check-relance está apertada.",
+    )
+    assert check_glossary(text, context(glossary)) == []
+
+
+def test_hyphenated_and_spaced_phrase_are_checked_independently() -> None:
+    # "in position" and "in-position" differ in separator; neither matches
+    # inside the other, so each is checked on its own occurrences.
+    glossary = [
+        GlossaryEntry(term="in position", translation="em posição"),
+        GlossaryEntry(term="in-position", translation="em-position"),
+    ]
+    # Only "in position" appears: "in-position" is not flagged (absent).
+    assert (
+        check_glossary(item("He played in position.", "Ele jogou em posição."), context(glossary))
+        == []
+    )
+    # Only "in-position" appears: "in position" is not flagged (absent).
+    assert (
+        check_glossary(item("He played in-position.", "Ele jogou em-position."), context(glossary))
+        == []
+    )
+
+
+def test_singular_term_is_not_flagged_when_only_plural_appears() -> None:
+    # Whole-word boundary protects "value bet" from matching inside
+    # "value bets"; only the plural entry is checked.
+    glossary = [
+        GlossaryEntry(term="value bet", translation="aposta de valor"),
+        GlossaryEntry(term="value bets", translation="apostas de valor"),
+    ]
+    assert (
+        check_glossary(item("Two value bets.", "Duas apostas de valor."), context(glossary)) == []
+    )
+    assert check_glossary(item("A value bet.", "Uma aposta de valor."), context(glossary)) == []
+
+
+def test_marginal_hand_singular_vs_plural() -> None:
+    glossary = [
+        GlossaryEntry(term="marginal hand", translation="mão marginal"),
+        GlossaryEntry(term="marginal hands", translation="mãos marginais"),
+    ]
+    assert check_glossary(item("A marginal hand.", "Uma mão marginal."), context(glossary)) == []
+    assert check_glossary(item("Marginal hands.", "Mãos marginais."), context(glossary)) == []
+
+
+def test_short_term_contained_in_longer_is_not_flagged() -> None:
+    # "raise" nests inside "check-raise" but means something different; only
+    # the longer term is checked when that's what appears in the source.
+    glossary = [
+        GlossaryEntry(term="raise", translation="aposta"),
+        GlossaryEntry(term="check-raise", translation="check-aposta"),
+    ]
+    assert (
+        check_glossary(item("A check-raise bluff.", "Um blefe de check-aposta."), context(glossary))
+        == []
+    )
+
+
 def test_empty_glossary() -> None:
     assert check_glossary(item("Mr. Fox", "Sr. Raposa"), context([])) == []
 

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from openbooktranslation.engines.base import TranslationRequest, render_user_message
 from openbooktranslation.engines.errors import AuthRequired, EngineUnavailable, RateLimited
+from openbooktranslation.pipeline.jobs import JobSpec
+from openbooktranslation.pipeline.stages.verify import VerificationAnswer, VerifyResult
 from openbooktranslation.storage.project import Project
 
 from .conftest import Api, wait_until_idle
@@ -316,3 +318,312 @@ async def test_retranslate_of_an_unknown_block_is_a_404(api: Api, tmp_path: Path
     # The project lock was released: a job can start.
     assert (await api.client.post(f"/api/projects/{project.slug}/jobs")).status_code == 201
     await wait_until_idle(api, project)
+
+
+async def test_retranslate_blocks_translates_every_listed_block_in_one_job(
+    api: Api, tmp_path: Path
+) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    api.engine.prefix = "[v2] "
+    calls_before = len(api.engine.log)
+    url = f"/api/projects/{project.slug}/blocks/retranslate"
+
+    response = await api.client.post(url, json={"block_ids": [BOLD, PLAIN]})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["failed"] == []
+    assert body["error"] is None
+    assert [b["id"] for b in body["blocks"]] == [BOLD, PLAIN]
+    assert [b["translation"] for b in body["blocks"]] == [
+        "[v2] Alpha ⟦1⟧bold⟦/1⟧ word.",
+        "[v2] Beta paragraph.",
+    ]
+    assert body["job"]["status"] == "completed"
+    assert body["job"]["blocks"] == [BOLD, PLAIN]
+    assert [req.block_ids for req in api.engine.log[calls_before:]] == [[BOLD, PLAIN]]
+
+
+async def test_retranslate_blocks_chunks_lists_longer_than_chunk_tokens(
+    api: Api, tmp_path: Path
+) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    config = project.load_pipeline()
+    config = config.model_copy(
+        update={
+            "stages": config.stages.model_copy(
+                update={"translate": config.stages.translate.model_copy(update={"chunk_tokens": 1})}
+            )
+        }
+    )
+    await project.save_pipeline(config)
+    calls_before = len(api.engine.log)
+
+    response = await api.client.post(
+        f"/api/projects/{project.slug}/blocks/retranslate", json={"block_ids": [BOLD, PLAIN]}
+    )
+
+    assert response.status_code == 200, response.text
+    assert [req.block_ids for req in api.engine.log[calls_before:]] == [[BOLD], [PLAIN]]
+    assert response.json()["job"]["blocks"] == [BOLD, PLAIN]
+
+
+async def test_retranslate_blocks_sends_a_note_and_model_to_every_block(
+    api: Api, tmp_path: Path
+) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    calls_before = len(api.engine.log)
+
+    response = await api.client.post(
+        f"/api/projects/{project.slug}/blocks/retranslate",
+        json={"block_ids": [BOLD, PLAIN], "note": f"  {NOTE}  ", "model": "claude-haiku-5-5"},
+    )
+
+    assert response.status_code == 200, response.text
+    [request] = api.engine.log[calls_before:]
+    assert [(block.id, block.note) for block in request.blocks] == [
+        (BOLD, NOTE),
+        (PLAIN, NOTE),
+    ]
+    assert request.model == "claude-haiku-5-5"
+    assert response.json()["job"]["model"] == "claude-haiku-5-5"
+
+
+async def test_retranslate_blocks_validates_refuses_edits_and_reports_partial_failure(
+    api: Api, tmp_path: Path
+) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    url = f"/api/projects/{project.slug}/blocks/retranslate"
+
+    empty = await api.client.post(url, json={"block_ids": []})
+    unknown = await api.client.post(url, json={"block_ids": ["9999-00000"]})
+    assert empty.status_code == 422
+    assert empty.json()["error"]["fields"][0]["path"] == "block_ids"
+    assert unknown.status_code == 404
+
+    await api.client.patch(block_url(project, PLAIN), json={"text": "Meu texto."})
+    refused = await api.client.post(url, json={"block_ids": [BOLD, PLAIN]})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "block_edited"
+    assert await project.repo.jobs()  # only the initial translate job so far
+    forced = await api.client.post(url, json={"block_ids": [PLAIN], "force": True})
+    assert forced.status_code == 200
+    assert forced.json()["blocks"][0]["status"] == "done"
+
+    config = project.load_pipeline()
+    config = config.model_copy(
+        update={
+            "stages": config.stages.model_copy(
+                update={"translate": config.stages.translate.model_copy(update={"chunk_tokens": 1})}
+            )
+        }
+    )
+    await project.save_pipeline(config)
+
+    async def fail_plain(_call: int, req: TranslationRequest) -> None:
+        if req.block_ids == [PLAIN]:
+            raise EngineUnavailable("the engine crashed")
+
+    api.engine.hook = fail_plain
+    partial = await api.client.post(url, json={"block_ids": [BOLD, PLAIN]})
+    assert partial.status_code == 200, partial.text
+    body = partial.json()
+    assert body["failed"] == [PLAIN]
+    assert body["error"] == "the engine crashed"
+    assert {b["id"]: b["status"] for b in body["blocks"]} == {BOLD: "done", PLAIN: "failed"}
+
+
+async def test_retranslate_blocks_is_a_409_while_a_job_runs(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    release = asyncio.Event()
+
+    async def hold(_call: int, _req: TranslationRequest) -> None:
+        await release.wait()
+
+    api.engine.hook = hold
+    await api.client.post(f"/api/projects/{project.slug}/jobs")
+
+    response = await api.client.post(
+        f"/api/projects/{project.slug}/blocks/retranslate", json={"block_ids": [BOLD]}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "job_running"
+    release.set()
+    await wait_until_idle(api, project)
+
+
+async def _make_verifiable(project: Project, block_ids: list[str]) -> None:
+    job = (
+        await project.repo.create_job(JobSpec(pipeline=project.load_pipeline(), blocks=block_ids))
+    ).id
+    for block_id in block_ids:
+        block = await project.repo.get_block(block_id)
+        await project.repo.revise_translations(
+            {block_id: (block.translation or "", f"{block.translation} fixed")}, "fake", "m", job
+        )
+
+
+async def test_verify_verifies_every_corrected_block_in_one_batch(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD, PLAIN])
+
+    from collections import deque
+
+    api.engine.mode = "scripted"
+    api.engine.script = deque(
+        [
+            VerifyResult(
+                verifications=[
+                    VerificationAnswer(id=BOLD, ok=True, reason=""),
+                    VerificationAnswer(id=PLAIN, ok=False, reason="muito literal"),
+                ]
+            )
+        ]
+    )
+
+    url = f"/api/projects/{project.slug}/blocks/verify"
+    response = await api.client.post(url)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["failed"] == []
+    assert body["error"] is None
+    assert [b["id"] for b in body["blocks"]] == [BOLD, PLAIN]
+    by_block = await project.repo.verifications_for([BOLD, PLAIN])
+    assert by_block[BOLD].verdict == "ok"
+    assert by_block[BOLD].reason == ""
+    assert by_block[BOLD].dismissed_at is None
+    assert by_block[PLAIN].verdict == "flagged"
+    assert by_block[PLAIN].reason == "muito literal"
+
+
+async def test_verify_skips_blocks_without_a_revision_or_an_edit(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD, PLAIN])
+    # PLAIN is edited by hand: it must not be verified.
+    await api.client.patch(block_url(project, PLAIN), json={"text": "Beta edited by hand"})
+
+    from collections import deque
+
+    api.engine.mode = "scripted"
+    api.engine.script = deque(
+        [VerifyResult(verifications=[VerificationAnswer(id=BOLD, ok=True, reason="")])]
+    )
+
+    url = f"/api/projects/{project.slug}/blocks/verify"
+    response = await api.client.post(url)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["failed"] == []
+    assert [b["id"] for b in body["blocks"]] == [BOLD]
+    by_block = await project.repo.verifications_for([BOLD, PLAIN])
+    assert set(by_block) == {BOLD}
+
+
+async def test_verify_reports_partial_failure(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD, PLAIN])
+    config = project.load_pipeline()
+    config = config.model_copy(
+        update={
+            "stages": config.stages.model_copy(
+                update={"translate": config.stages.translate.model_copy(update={"chunk_tokens": 1})}
+            )
+        }
+    )
+    await project.save_pipeline(config)
+
+    from collections import deque
+
+    api.engine.mode = "scripted"
+    api.engine.script = deque(
+        [
+            VerifyResult(verifications=[VerificationAnswer(id=BOLD, ok=True, reason="")]),
+            EngineUnavailable("the engine crashed"),
+        ]
+    )
+
+    url = f"/api/projects/{project.slug}/blocks/verify"
+    response = await api.client.post(url)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["failed"] == [PLAIN]
+    assert body["error"] == "the engine crashed"
+    assert {b["id"]: b["status"] for b in body["blocks"]} == {BOLD: "done"}
+    by_block = await project.repo.verifications_for([BOLD, PLAIN])
+    assert set(by_block) == {BOLD}
+
+
+async def test_verify_is_a_409_while_a_job_runs(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD])
+
+    release = asyncio.Event()
+
+    async def hold(_call: int, _req: TranslationRequest) -> None:
+        await release.wait()
+
+    api.engine.hook = hold
+    await api.client.post(f"/api/projects/{project.slug}/jobs")
+
+    response = await api.client.post(f"/api/projects/{project.slug}/blocks/verify")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "job_running"
+    release.set()
+    await wait_until_idle(api, project)
+
+
+async def test_verifications_listing_and_dismiss(api: Api, tmp_path: Path) -> None:
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD, PLAIN])
+
+    from collections import deque
+
+    api.engine.mode = "scripted"
+    api.engine.script = deque(
+        [
+            VerifyResult(
+                verifications=[
+                    VerificationAnswer(id=BOLD, ok=True, reason=""),
+                    VerificationAnswer(id=PLAIN, ok=False, reason="muito literal"),
+                ]
+            )
+        ]
+    )
+    await api.client.post(f"/api/projects/{project.slug}/blocks/verify")
+
+    # Only PLAIN is flagged.
+    response = await api.client.get(f"/api/projects/{project.slug}/verifications?verdict=flagged")
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["items"][0]["block_id"] == PLAIN
+
+    # Dismiss the flag: it no longer counts.
+    response = await api.client.put(
+        f"/api/projects/{project.slug}/blocks/{PLAIN}/verification/dismiss"
+    )
+    assert response.status_code == 200
+    assert response.json()["verification"]["dismissed"] is True
+    response = await api.client.get(f"/api/projects/{project.slug}/verifications?verdict=flagged")
+    assert response.json()["total"] == 0
+
+    # Undo the dismissal.
+    response = await api.client.delete(
+        f"/api/projects/{project.slug}/blocks/{PLAIN}/verification/dismiss"
+    )
+    assert response.status_code == 200
+    assert response.json()["verification"]["dismissed"] is False
+    response = await api.client.get(f"/api/projects/{project.slug}/verifications?verdict=flagged")
+    assert response.json()["total"] == 1

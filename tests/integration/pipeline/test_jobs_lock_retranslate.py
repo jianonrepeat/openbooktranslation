@@ -7,6 +7,7 @@ per open file, so it conflicts even inside one process.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 
 import pytest
 
@@ -24,7 +25,7 @@ from openbooktranslation.storage.project import Project, ProjectStore
 from openbooktranslation.storage.repository import JobStatus, TranslationStatus
 from tests.helpers.engines import HookEngine
 
-from .conftest import ManagerFactory, drain
+from .conftest import ManagerFactory, configure, drain
 
 S = TranslationStatus
 BOLD = "0000-00001"
@@ -174,6 +175,52 @@ async def test_retranslate_sends_only_the_given_blocks(
     assert types[-1] == "job.completed"
     # wait() reports the retranslation job row.
     assert await manager.wait(md_project) == outcome.job
+
+
+async def test_retranslate_chunks_a_long_batch_into_several_requests(
+    md_project: Project, make_manager: ManagerFactory
+) -> None:
+    await translated(md_project, make_manager)
+    configure(md_project, chunk_tokens=1)
+    engine = HookEngine(prefix="[v2] ")
+    manager = make_manager(engine)
+
+    outcome = await manager.retranslate(md_project, [BOLD, PLAIN])
+
+    assert [req.block_ids for req in engine.log] == [[BOLD], [PLAIN]]
+    assert outcome.done == [BOLD, PLAIN]
+    assert outcome.failed == []
+    assert outcome.error is None
+    assert outcome.job.status is JobStatus.COMPLETED
+    assert outcome.job.config["blocks"] == [BOLD, PLAIN]
+    assert (await md_project.repo.get_translation(BOLD)).text == "[v2] Alpha ⟦1⟧bold⟦/1⟧ word."
+    assert (await md_project.repo.get_translation(PLAIN)).text == "[v2] Beta paragraph."
+
+
+async def test_a_batch_retranslation_scales_its_timeout_with_the_chunks(
+    md_project: Project, make_manager: ManagerFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await translated(md_project, make_manager)
+    configure(md_project, chunk_tokens=1)
+    engine = HookEngine(prefix="[v2] ")
+    manager = make_manager(engine)
+    budgets: list[float | None] = []
+
+    async def record(
+        awaitable: Awaitable[RetranslateOutcome], deadline: float | None
+    ) -> RetranslateOutcome:
+        budgets.append(deadline)
+        return await awaitable
+
+    monkeypatch.setattr("openbooktranslation.pipeline.jobs.asyncio.wait_for", record)
+    outcome = await manager.retranslate(md_project, [BOLD, PLAIN], timeout=0.2)
+
+    assert budgets == [pytest.approx(0.4)]
+    assert [req.block_ids for req in engine.log] == [[BOLD], [PLAIN]]
+    assert outcome.done == [BOLD, PLAIN]
+    assert outcome.failed == []
+    assert outcome.error is None
+    assert outcome.job.status is JobStatus.COMPLETED
 
 
 async def test_retranslate_refuses_edited_blocks_without_force(
