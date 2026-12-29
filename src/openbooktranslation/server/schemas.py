@@ -35,6 +35,7 @@ from openbooktranslation.storage.repository import (
     StatusCounts,
     TranslationStatus,
     UsageSummary,
+    VerificationRecord,
 )
 
 if TYPE_CHECKING:
@@ -564,6 +565,31 @@ class RevisionOut(BaseModel):
         return cls.model_validate(revision.model_dump(exclude={"id", "block_id"}))
 
 
+class VerificationOut(BaseModel):
+    """Whether an LLM verification agreed a review correction held up."""
+
+    verdict: Literal["ok", "flagged"]
+    reason: str
+    dismissed: bool
+    """Marked as fine by the person (the flag no longer counts)."""
+    dismissed_at: str | None
+    engine: str | None
+    model: str | None
+    created_at: str
+
+    @classmethod
+    def of(cls, verification: VerificationRecord) -> VerificationOut:
+        return cls(
+            verdict=verification.verdict,
+            reason=verification.reason,
+            dismissed=verification.dismissed_at is not None,
+            dismissed_at=verification.dismissed_at,
+            engine=verification.engine,
+            model=verification.model,
+            created_at=verification.created_at,
+        )
+
+
 class FindingPage(BaseModel):
     items: list[FindingOut]
     total: int
@@ -605,6 +631,8 @@ class BlockOut(BaseModel):
     """The block's QA findings (E07)."""
     revision: RevisionOut | None
     """The latest correction of the LLM review pass, if any."""
+    verification: VerificationOut | None
+    """Whether an LLM verification agreed that correction held up, if any."""
 
     @classmethod
     def of(
@@ -612,6 +640,7 @@ class BlockOut(BaseModel):
         block: BlockRecord,
         findings: Sequence[FindingRecord] = (),
         revision: RevisionRecord | None = None,
+        verification: VerificationRecord | None = None,
     ) -> BlockOut:
         return cls(
             id=block.id,
@@ -630,6 +659,7 @@ class BlockOut(BaseModel):
             updated_at=block.updated_at,
             findings=[FindingOut.of(finding) for finding in findings],
             revision=None if revision is None else RevisionOut.of(revision),
+            verification=None if verification is None else VerificationOut.of(verification),
         )
 
 
@@ -660,6 +690,37 @@ class RetranslateIn(_In):
 class RetranslateOut(BaseModel):
     block: BlockOut
     job: JobOut
+
+
+class RetranslateBlocksIn(RetranslateIn):
+    block_ids: list[str] = Field(min_length=1)
+    """The blocks to retranslate together in one job."""
+
+
+class RetranslateBlocksOut(BaseModel):
+    blocks: list[BlockOut]
+    failed: list[str]
+    error: str | None = None
+    job: JobOut
+
+
+class VerifyBlocksOut(BaseModel):
+    blocks: list[BlockOut]
+    failed: list[str]
+    error: str | None = None
+
+
+class VerificationItem(BaseModel):
+    block_id: str
+    document_idx: int
+
+
+class VerificationPage(BaseModel):
+    items: list[VerificationItem]
+    total: int
+    """Current, non-dismissed verifications matching the verdict."""
+    offset: int
+    limit: int
 
 
 class GlossaryDoc(_In):

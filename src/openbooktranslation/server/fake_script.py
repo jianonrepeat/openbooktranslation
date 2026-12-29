@@ -68,6 +68,7 @@ from openbooktranslation.pipeline.edits import count_occurrences
 from openbooktranslation.pipeline.stages.analyze import AnalysisResult
 from openbooktranslation.pipeline.stages.metadata import BookMetadataResult
 from openbooktranslation.pipeline.stages.review import ReviewResult
+from openbooktranslation.pipeline.stages.verify import VerifyResult
 
 FAKE_SCRIPT_ENV = "OBT_FAKE_ENGINE_SCRIPT"
 OVERRIDABLE_ENGINES = ("fake",)
@@ -173,7 +174,10 @@ class ScriptedFakeEngine(FakeEngine):
             payload = self._analysis.model_dump()
         elif schema is ReviewResult:
             blocks: list[dict[str, Any]] = json.loads(user)["blocks"]
-            payload = {"blocks": [r for b in blocks if (r := self._review(b)) is not None]}
+            payload = {"translations": [r for b in blocks if (r := self._review(b)) is not None]}
+        elif schema is VerifyResult:
+            blocks = json.loads(user)["blocks"]
+            payload = {"verifications": [{"id": b["id"], "ok": True, "reason": ""} for b in blocks]}
         else:
             return await super().complete_json(system, user, schema, model=model, effort=effort)
         self.json_calls.append((system, user))

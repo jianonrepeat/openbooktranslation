@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
 
@@ -17,6 +17,8 @@ from openbooktranslation.server.schemas import (
     FindingOut,
     FindingPage,
     QAOut,
+    VerificationItem,
+    VerificationPage,
 )
 from openbooktranslation.server.state import ProjectDep, StateDep
 from openbooktranslation.storage.project import Project
@@ -28,15 +30,17 @@ MAX_PAGE = 500
 
 
 async def blocks_out(project: Project, blocks: Sequence[BlockRecord]) -> list[BlockOut]:
-    """``BlockOut`` items with each block's findings and latest revision."""
+    """``BlockOut`` items with each block's findings, latest revision and verification."""
     ids = [block.id for block in blocks]
     findings = await project.repo.findings_for(ids)
     revisions = await project.repo.revisions_for(ids)
+    verifications = await project.repo.verifications_for(ids)
     return [
         BlockOut.of(
             block,
             findings.get(block.id, []),
             next(iter(revisions.get(block.id, [])), None),
+            verifications.get(block.id),
         )
         for block in blocks
     ]
@@ -153,4 +157,46 @@ async def dismiss_finding(project: ProjectDep, block_id: str, check: CheckName) 
 async def undismiss_finding(project: ProjectDep, block_id: str, check: CheckName) -> BlockOut:
     """Undo a dismissal (nothing happens when there is none)."""
     await project.repo.undismiss_finding(block_id, check)
+    return await block_out(project, block_id)
+
+
+VERIFICATION_DISMISS_PATH = "/projects/{slug}/blocks/{block_id}/verification/dismiss"
+
+
+@router.get("/projects/{slug}/verifications")
+async def list_verifications(
+    project: ProjectDep,
+    verdict: Literal["ok", "flagged"] = "flagged",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = 100,
+) -> VerificationPage:
+    """Current, non-dismissed verifications of ``verdict``, in reading order, page by page."""
+    items, total = await project.repo.verifications(verdict, offset, limit)
+    return VerificationPage(
+        items=[VerificationItem(**item) for item in items],
+        total=total,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.put(VERIFICATION_DISMISS_PATH)
+async def dismiss_verification(project: ProjectDep, block_id: str) -> BlockOut:
+    """Mark the block's current verification as dismissed (``flagged`` becomes fine).
+
+    404 ``verification_not_found`` when the block has no current verification or it is
+    already dismissed."""
+    if not await project.repo.dismiss_verification(block_id):
+        raise ApiError(
+            404,
+            "verification_not_found",
+            f"block {block_id} has no verification to dismiss",
+        )
+    return await block_out(project, block_id)
+
+
+@router.delete(VERIFICATION_DISMISS_PATH)
+async def undismiss_verification(project: ProjectDep, block_id: str) -> BlockOut:
+    """Clear a verification's dismissal (nothing happens when there is none)."""
+    await project.repo.undismiss_verification(block_id)
     return await block_out(project, block_id)

@@ -14,7 +14,11 @@ from fastapi.responses import StreamingResponse
 from openbooktranslation.pipeline.jobs import JobNotRunning
 from openbooktranslation.server.errors import ERROR_RESPONSES, ApiError, FieldError
 from openbooktranslation.server.schemas import JobEvent, JobOut, JobSnapshot, StartJobIn
-from openbooktranslation.server.sse import job_event_stream
+from openbooktranslation.server.sse import (
+    job_event_stream,
+    polish_event_stream,
+    verify_event_stream,
+)
 from openbooktranslation.server.state import ProjectDep, StateDep
 from openbooktranslation.storage.repository import JobStatus
 
@@ -136,6 +140,108 @@ async def job_events(
         project=project,
         job_id=job_id,
         manager=state.manager,
+        bus=state.bus,
+        run_id=state.run_id,
+        last_event_id=last_event_id or last_event_id_query,
+        heartbeat_interval=state.options.heartbeat_interval,
+        sleep=state.sleep,
+        stopping=state.stopping,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/projects/{slug}/verify/events",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": (
+                "Server-sent events of a verify-all run: ``job.progress`` events (``done`` of "
+                "``total`` corrected blocks) while verify runs, with `: heartbeat` comments "
+                "every 15 s. Ends when the client disconnects."
+            ),
+            "content": {
+                "text/event-stream": {
+                    "schema": {
+                        "oneOf": [
+                            {"$ref": "#/components/schemas/JobEvent"},
+                        ]
+                    }
+                }
+            },
+        }
+    },
+)
+async def verify_events(
+    project: ProjectDep,
+    state: StateDep,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    last_event_id_query: Annotated[
+        str | None,
+        Query(
+            alias="last_event_id",
+            description="Like the Last-Event-ID header, for clients that cannot set it.",
+        ),
+    ] = None,
+) -> StreamingResponse:
+    """The verify-all progress event stream (``text/event-stream``)."""
+    stream = verify_event_stream(
+        project=project,
+        bus=state.bus,
+        run_id=state.run_id,
+        last_event_id=last_event_id or last_event_id_query,
+        heartbeat_interval=state.options.heartbeat_interval,
+        sleep=state.sleep,
+        stopping=state.stopping,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/projects/{slug}/polish/events",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": (
+                "Server-sent events of a polish run: ``review.progress`` events (``done`` of "
+                "``total`` blocks reviewed) while polish runs, with `: heartbeat` comments "
+                "every 15 s. Ends when the client disconnects."
+            ),
+            "content": {
+                "text/event-stream": {
+                    "schema": {
+                        "oneOf": [
+                            {"$ref": "#/components/schemas/JobEvent"},
+                        ]
+                    }
+                }
+            },
+        }
+    },
+)
+async def polish_events(
+    project: ProjectDep,
+    state: StateDep,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    last_event_id_query: Annotated[
+        str | None,
+        Query(
+            alias="last_event_id",
+            description="Like the Last-Event-ID header, for clients that cannot set it.",
+        ),
+    ] = None,
+) -> StreamingResponse:
+    """The polish progress event stream (``text/event-stream``)."""
+    stream = polish_event_stream(
+        project=project,
         bus=state.bus,
         run_id=state.run_id,
         last_event_id=last_event_id or last_event_id_query,

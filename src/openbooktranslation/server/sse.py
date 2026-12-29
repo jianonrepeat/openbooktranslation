@@ -185,6 +185,144 @@ async def job_event_stream(
         subscription.close()
 
 
+async def _project_event_stream(
+    *,
+    project: Project,
+    bus: EventBus,
+    run_id: str,
+    last_event_id: str | None = None,
+    heartbeat_interval: float = HEARTBEAT_INTERVAL,
+    sleep: SleepFn = asyncio.sleep,
+    stopping: asyncio.Event | None = None,
+    accept: Callable[[Event], bool],
+    terminal: Callable[[Event], bool] = lambda event: False,
+) -> AsyncIterator[str]:
+    """Shared SSE loop for project-scoped streams (verify, polish).
+
+    Subscribes to the project bus, replays events after ``Last-Event-ID`` that ``accept``,
+    then yields live events that ``accept``. Ends on client disconnect, server shutdown
+    (``stopping``), or when ``terminal`` is true for an event. Cancels pending futures and
+    closes the subscription on exit.
+    """
+    subscription = bus.subscribe(project=project.slug)
+    after = parse_last_event_id(last_event_id, run_id)
+    stop = asyncio.ensure_future((stopping or asyncio.Event()).wait())
+    last_seq = 0
+    getter: asyncio.Future[Event] | None = None
+    ticker: asyncio.Future[Any] | None = None
+    try:
+        if after is not None:
+            replay, _complete = bus.since(after, project=project.slug)
+            for event in replay:
+                if event.seq <= last_seq:
+                    continue
+                if accept(event):
+                    last_seq = event.seq
+                    yield _event_message(run_id, event)
+                    if terminal(event):
+                        return
+        while True:
+            if getter is None:
+                getter = asyncio.ensure_future(subscription.get())
+            ticker = asyncio.ensure_future(sleep(heartbeat_interval))
+            done, _ = await asyncio.wait(
+                {getter, ticker, stop}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if stop in done:
+                return
+            if getter not in done:
+                yield HEARTBEAT
+                continue
+            ticker.cancel()
+            ticker = None
+            event = getter.result()
+            getter = None
+            if event.seq <= last_seq or not accept(event):
+                continue
+            last_seq = event.seq
+            yield _event_message(run_id, event)
+            if terminal(event):
+                return
+    finally:
+        for future in (getter, ticker, stop):
+            if future is not None:
+                future.cancel()
+        subscription.close()
+
+
+async def verify_event_stream(
+    *,
+    project: Project,
+    bus: EventBus,
+    run_id: str,
+    last_event_id: str | None = None,
+    heartbeat_interval: float = HEARTBEAT_INTERVAL,
+    sleep: SleepFn = asyncio.sleep,
+    stopping: asyncio.Event | None = None,
+) -> AsyncIterator[str]:
+    """Server-sent events of a verify-all run for one project (no job row).
+
+    Yields ``job.progress`` events (their ``job_id`` is ``None``) published while verify runs:
+    ``done`` of ``total`` corrected blocks. There is no snapshot — verify is short-lived, so a
+    subscriber sees what happens after it connects. The stream ends when the client disconnects
+    or the server shuts down.
+    """
+    async for message in _project_event_stream(
+        project=project,
+        bus=bus,
+        run_id=run_id,
+        last_event_id=last_event_id,
+        heartbeat_interval=heartbeat_interval,
+        sleep=sleep,
+        stopping=stopping,
+        accept=lambda event: event.job_id is None and event.type == "job.progress",
+    ):
+        yield message
+
+
+async def polish_event_stream(
+    *,
+    project: Project,
+    bus: EventBus,
+    run_id: str,
+    last_event_id: str | None = None,
+    heartbeat_interval: float = HEARTBEAT_INTERVAL,
+    sleep: SleepFn = asyncio.sleep,
+    stopping: asyncio.Event | None = None,
+) -> AsyncIterator[str]:
+    """Server-sent events of a polish run for one project.
+
+    Yields ``review.progress`` events (their ``job_id`` is ``None``) published while polish
+    runs: ``done`` of ``total`` blocks reviewed, plus the polish job's lifecycle events
+    (``job.started``, ``job.paused``, ``job.resumed``, ``job.completed``, ``job.failed``).
+    Polish and a translate job never run together, so those lifecycle events are the polish
+    job's. There is
+    no snapshot — polish is short-lived, so a subscriber sees what happens after it connects.
+    The stream ends when the client disconnects or the server shuts down.
+    """
+    lifecycle = {
+        "job.started",
+        "job.paused",
+        "job.resumed",
+        "job.completed",
+        "job.failed",
+        "job.cancelled",
+    }
+    async for message in _project_event_stream(
+        project=project,
+        bus=bus,
+        run_id=run_id,
+        last_event_id=last_event_id,
+        heartbeat_interval=heartbeat_interval,
+        sleep=sleep,
+        stopping=stopping,
+        accept=lambda event: (
+            (event.type == "review.progress" and event.job_id is None) or event.type in lifecycle
+        ),
+    ):
+        yield message
+
+
 def _event_message(run_id: str, event: Event) -> str:
     return sse_message(event.model_dump_json(), event=event.type, id=event_id(run_id, event))
 

@@ -28,6 +28,7 @@ from openbooktranslation.pipeline.jobs import (
     JobAlreadyRunning,
     JobNotRunning,
     RetranslateTimeout,
+    VerifyTimeout,
 )
 from openbooktranslation.pipeline.stages.metadata import MetadataEditedError
 from openbooktranslation.pipeline.stages.rebuild import ExportError
@@ -128,6 +129,7 @@ _DOMAIN_ERRORS: list[tuple[type[Exception], int, str]] = [
     (MetadataEditedError, 409, "metadata_edited"),
     (InvalidTransition, 409, "invalid_transition"),
     (RetranslateTimeout, 504, "timeout"),
+    (VerifyTimeout, 504, "timeout"),
     (ExportError, 400, "export_error"),
     (ConfigError, 400, "invalid_config"),
     (UnknownPresetError, 422, "unknown_preset"),
