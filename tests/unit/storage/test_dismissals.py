@@ -29,6 +29,15 @@ def finding(block_id: str, check: str = "length_ratio", **data: object) -> Findi
     )
 
 
+async def fid(repo: Repository, block_id: str, check: str) -> int:
+    """The id of the finding ``check`` on ``block_id``, or -1 when there is none."""
+    found = await repo.findings_for([block_id])
+    for f in found.get(block_id, []):
+        if f.check == check:
+            return f.id
+    return -1
+
+
 @pytest.fixture
 async def checked(repo: Repository) -> Repository:
     """Three translated blocks: A and B with a length finding, B also a glossary one."""
@@ -63,34 +72,42 @@ async def test_finding_data_round_trips(checked: Repository) -> None:
 
 
 async def test_dismiss_and_undismiss(checked: Repository) -> None:
-    assert await checked.dismiss_finding(A, "length_ratio") is True
-    assert await checked.dismiss_finding(A, "length_ratio") is True  # idempotent
+    assert await checked.dismiss_finding(A, await fid(checked, A, "length_ratio")) is True
+    assert (
+        await checked.dismiss_finding(A, await fid(checked, A, "length_ratio")) is True
+    )  # idempotent
     assert await _dismissed(checked) == {
         (A, "length_ratio"): True,
         (B, "length_ratio"): False,
         (B, "glossary"): False,
     }
-    assert await checked.undismiss_finding(A, "length_ratio") is True
-    assert await checked.undismiss_finding(A, "length_ratio") is False
+    assert await checked.undismiss_finding(A, await fid(checked, A, "length_ratio")) is True
+    assert await checked.undismiss_finding(A, await fid(checked, A, "length_ratio")) is False
     assert not any((await _dismissed(checked)).values())
 
 
 async def test_only_an_existing_finding_of_a_translated_block_can_be_dismissed(
     checked: Repository,
 ) -> None:
-    assert await checked.dismiss_finding(A, "glossary") is False  # no such finding
-    assert await checked.dismiss_finding(C, "length_ratio") is False
+    assert (
+        await checked.dismiss_finding(A, await fid(checked, A, "glossary")) is False
+    )  # no such finding
+    assert await checked.dismiss_finding(C, await fid(checked, C, "length_ratio")) is False
     await checked.replace_findings(["0000-00000"], [finding("0000-00000")])
-    assert await checked.dismiss_finding("0000-00000", "length_ratio") is False  # no text
+    assert (
+        await checked.dismiss_finding(
+            "0000-00000", await fid(checked, "0000-00000", "length_ratio")
+        )
+    ) is False  # no text
     with pytest.raises(UnknownBlockError):
-        await checked.dismiss_finding("9999-00000", "length_ratio")
+        await checked.dismiss_finding("9999-00000", 1)
     with pytest.raises(UnknownBlockError):
-        await checked.undismiss_finding("9999-00000", "length_ratio")
+        await checked.undismiss_finding("9999-00000", 1)
 
 
 async def test_counts_and_filters_leave_dismissed_findings_out(checked: Repository) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
-    await checked.dismiss_finding(B, "glossary")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
+    await checked.dismiss_finding(B, await fid(checked, B, "glossary"))
 
     summary = await checked.finding_summary()
     assert (summary.total, summary.blocks, summary.by_check) == (1, 1, {"length_ratio": 1})
@@ -114,20 +131,20 @@ async def test_counts_and_filters_leave_dismissed_findings_out(checked: Reposito
 
 
 async def test_a_dismissal_survives_a_qa_rerun(checked: Repository) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
     await checked.replace_findings([A], [finding(A, ratio=0.3, min=0.5, max=2.0)])
     assert (await _dismissed(checked))[(A, "length_ratio")] is True
 
 
 async def test_an_edit_makes_a_dismissal_lapse(checked: Repository) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
     await checked.edit_translation(A, "Alfa, editado.")
     await checked.replace_findings([A], [finding(A)])  # still too short, say
     assert (await _dismissed(checked))[(A, "length_ratio")] is False
 
 
 async def test_a_new_translation_makes_a_dismissal_lapse(checked: Repository) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
     await checked.requeue([A])
     await translate(checked, {A: "Alfa de novo."})
     await checked.replace_findings([A], [finding(A)])
@@ -135,7 +152,7 @@ async def test_a_new_translation_makes_a_dismissal_lapse(checked: Repository) ->
 
 
 async def test_a_revision_makes_a_dismissal_lapse(checked: Repository) -> None:
-    await checked.dismiss_finding(B, "glossary")
+    await checked.dismiss_finding(B, await fid(checked, B, "glossary"))
     await checked.revise_translations({B: ("Beta ⟦1⟧negrito⟦/1⟧.", "Bê.")}, "fake", "m", None)
     await checked.replace_findings([B], [finding(B, "glossary")])
     assert (await _dismissed(checked))[(B, "glossary")] is False
@@ -144,7 +161,7 @@ async def test_a_revision_makes_a_dismissal_lapse(checked: Repository) -> None:
 async def test_a_dismissal_only_holds_for_the_text_it_was_made_for(
     checked: Repository,
 ) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
     with closing(connect(checked.path)) as conn:  # a change that bypasses the repository
         conn.execute("UPDATE translations SET text = 'Outro.' WHERE block_id = ?", (A,))
     assert (await _dismissed(checked))[(A, "length_ratio")] is False
@@ -199,23 +216,25 @@ async def test_review_dismissals_need_the_text_the_reviewer_saw(checked: Reposit
 
 
 async def test_a_users_dismissal_is_kept_and_wins(checked: Repository) -> None:
-    await checked.dismiss_finding(B, "glossary")
+    await checked.dismiss_finding(B, await fid(checked, B, "glossary"))
     alarms = {B: ("Beta ⟦1⟧negrito⟦/1⟧.", {"glossary": "fine"})}
     assert await checked.review_dismissals(alarms, "fake", "m", None) == []
     [user] = [f for f in (await checked.findings_for([B]))[B] if f.check == "glossary"]
     assert user.dismissal is not None
     assert user.dismissal.by == "user"
 
-    await checked.undismiss_finding(B, "glossary")
+    await checked.undismiss_finding(B, await fid(checked, B, "glossary"))
     assert await checked.review_dismissals(alarms, "fake", "m", None) == [B]
-    await checked.dismiss_finding(B, "glossary")  # the user confirms it: now theirs
+    await checked.dismiss_finding(
+        B, await fid(checked, B, "glossary")
+    )  # the user confirms it: now theirs
     [mine] = [f for f in (await checked.findings_for([B]))[B] if f.check == "glossary"]
     assert mine.dismissal is not None
     assert (mine.dismissal.by, mine.dismissal.reason, mine.dismissal.model) == ("user", None, None)
 
 
 async def test_a_lapsed_dismissal_is_replaced_by_the_reviews(checked: Repository) -> None:
-    await checked.dismiss_finding(A, "length_ratio")
+    await checked.dismiss_finding(A, await fid(checked, A, "length_ratio"))
     with closing(connect(checked.path)) as conn:  # the text changed behind the repository
         conn.execute("UPDATE translations SET text = 'Alfa!' WHERE block_id = ?", (A,))
     assert await checked.review_dismissals(
@@ -224,3 +243,37 @@ async def test_a_lapsed_dismissal_is_replaced_by_the_reviews(checked: Repository
     [found] = (await checked.findings_for([A]))[A]
     assert found.dismissal is not None
     assert found.dismissal.by == "review"
+
+
+# ---------------------------------------------- two findings of one check in a block
+
+
+async def test_two_same_check_findings_keep_their_own_dismissals(checked: Repository) -> None:
+    """Two glossary findings in one block: dismissing one leaves the other flagged, and a QA
+    rerun re-attaches each dismissal to its own new finding (matched by message)."""
+
+    def glossary(term: str, rendering: str) -> Finding:
+        return finding(B, "glossary", term=term, rendering=rendering).model_copy(
+            update={"message": f"'{term}' should be rendered as '{rendering}'."}
+        )
+
+    both = [glossary("Beta", "Bê"), glossary("bet", "aposta")]
+    await checked.replace_findings([B], both)
+    [first, second] = (await checked.findings_for([B]))[B]
+    await checked.dismiss_finding(B, first.id)
+    assert [f.dismissed for f in (await checked.findings_for([B]))[B]] == [True, False]
+    await checked.dismiss_finding(B, second.id)
+    assert all(f.dismissed for f in (await checked.findings_for([B]))[B])
+
+    # QA finds both again (new ids): each dismissal survives on its own finding.
+    await checked.replace_findings([B], both)
+    after = (await checked.findings_for([B]))[B]
+    assert len(after) == 2
+    assert all(f.dismissed for f in after)
+
+    # Only one is found again: its dismissal survives; the other lapsed with its finding.
+    await checked.replace_findings([B], [glossary("Beta", "Bê")])
+    [remaining] = (await checked.findings_for([B]))[B]
+    assert remaining.dismissed is True
+    assert remaining.dismissal is not None
+    assert remaining.dismissal.by == "user"

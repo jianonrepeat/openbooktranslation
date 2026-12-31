@@ -261,7 +261,7 @@ async def test_migration_0004_upgrades_an_e11_era_project(tmp_path: Path) -> Non
     [old] = (await repo.findings_for(["0000-00000"]))["0000-00000"]
     assert (old.data, old.dismissed) == ({}, False)
     assert old.message.startswith("the translation is much shorter")
-    assert await repo.dismiss_finding("0000-00000", "length_ratio") is True
+    assert await repo.dismiss_finding("0000-00000", old.id) is True
     assert (await repo.finding_summary()).total == 0
 
 
@@ -346,6 +346,43 @@ async def test_migration_0009_keeps_the_revisions_of_an_e17_era_project(tmp_path
     assert await repo.revise_translations(changes, "fake", None, None, {"0000-00000": [note]})
     newest = (await repo.revisions_for(["0000-00000"]))["0000-00000"][0]
     assert (newest.category, newest.severity, newest.reason) == ("grammar", "minor", "Punkt.")
+
+
+async def test_migration_0011_keeps_the_dismissals_of_a_pre_e12_followup_project(
+    tmp_path: Path,
+) -> None:
+    """A project whose dismissals were per (block, check) (schema 10) keeps them per finding,
+    with who dismissed them and why: a review dismissal stays the review's, not the user's."""
+    assert load_migrations()[10].name == "0011_per_finding_dismissals.sql"
+    path = tmp_path / "p.sqlite"
+    _v1_project_database(path)
+    with closing(connect(path)) as conn:
+        migrate(conn, load_migrations()[:10])
+        conn.executescript(
+            """
+            INSERT INTO qa_findings (block_id, "check", severity, message, created_at)
+            VALUES ('0000-00000', 'length_ratio', 'warning', 'm', '2026-06-01T00:00:00+00:00');
+            INSERT INTO qa_dismissals (block_id, "check", text_hash, created_at,
+                dismissed_by, reason, engine, model, job_id)
+            VALUES ('0000-00000', 'length_ratio', obt_text_hash('Hallo.'),
+                '2026-06-02T00:00:00+00:00', 'review', 'close enough', 'fake', 'm1', NULL);
+            """
+        )
+        assert schema_version(conn) == 10
+
+    with closing(open_db(path)) as conn:
+        assert schema_version(conn) == latest_version()
+
+    repo = Repository(path)
+    [old] = (await repo.findings_for(["0000-00000"]))["0000-00000"]
+    assert old.dismissed is True
+    assert old.dismissal is not None
+    assert (old.dismissal.by, old.dismissal.reason, old.dismissal.engine, old.dismissal.model) == (
+        "review",
+        "close enough",
+        "fake",
+        "m1",
+    )
 
 
 def test_a_fresh_database_has_the_revision_reasons(tmp_path: Path) -> None:

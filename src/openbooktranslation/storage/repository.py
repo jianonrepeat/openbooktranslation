@@ -508,14 +508,14 @@ def _translation_record(row: Sequence[Any]) -> TranslationRecord:
 
 _DISMISSED = (
     "EXISTS (SELECT 1 FROM qa_dismissals x JOIN translations xt ON xt.block_id = x.block_id"
-    ' WHERE x.block_id = f.block_id AND x."check" = f."check"'
+    " WHERE x.block_id = f.block_id AND x.finding_id = f.id"
     " AND x.text_hash = obt_text_hash(xt.text))"
 )
 """SQL: whether finding ``f`` is dismissed for its block's current translation."""
 
 _CONFIRMED = (
     "EXISTS (SELECT 1 FROM qa_findings f JOIN qa_dismissals d ON d.block_id = f.block_id"
-    ' AND d."check" = f."check"'
+    " AND d.finding_id = f.id"
     " WHERE f.block_id = b.id AND d.dismissed_by = 'review'"
     " AND d.text_hash = obt_text_hash(t.text))"
 )
@@ -528,7 +528,7 @@ _FINDING_COLUMNS = (
 _FINDING_FROM = " FROM qa_findings f JOIN blocks b ON b.id = f.block_id"
 _FINDING_DISMISSAL = (
     " LEFT JOIN translations dt ON dt.block_id = f.block_id"
-    ' LEFT JOIN qa_dismissals d ON d.block_id = f.block_id AND d."check" = f."check"'
+    " LEFT JOIN qa_dismissals d ON d.finding_id = f.id"
     " AND d.text_hash = obt_text_hash(dt.text)"
 )
 """Joins the dismissal that holds for the block's current translation (columns ``d.*``)."""
@@ -1002,6 +1002,15 @@ class Repository:
 
         return await self._read(query)
 
+    async def book_texts(self) -> list[str]:
+        """Every block's source text, in reading order (one query for the whole book)."""
+
+        def query(conn: sqlite3.Connection) -> list[str]:
+            rows = conn.execute("SELECT b.source FROM blocks b ORDER BY b.document_idx, b.seq")
+            return [row[0] for row in rows]
+
+        return await self._read(query)
+
     async def get_block(self, block_id: str) -> BlockRecord:
         """One block with its translation state; raises :class:`UnknownBlockError`."""
         sql = f"SELECT {_BLOCK_COLUMNS}{_BLOCK_FROM} WHERE b.id = ?"
@@ -1011,6 +1020,21 @@ class Repository:
             if row is None:
                 raise UnknownBlockError([block_id])
             return _block_record(row)
+
+        return await self._read(query)
+
+    async def blocks_by_ids(self, block_ids: Sequence[str]) -> dict[str, BlockRecord]:
+        """The blocks with these ids, keyed by id in the requested order; ids that do not
+        exist are left out."""
+        ids = list(dict.fromkeys(block_ids))
+        if not ids:
+            return {}
+        sql = f"SELECT {_BLOCK_COLUMNS}{_BLOCK_FROM} WHERE b.id IN ({_placeholders(len(ids))})"
+
+        def query(conn: sqlite3.Connection) -> dict[str, BlockRecord]:
+            records = [_block_record(row) for row in conn.execute(sql, ids)]
+            by_id = {record.id: record for record in records}
+            return {block_id: by_id[block_id] for block_id in ids if block_id in by_id}
 
         return await self._read(query)
 
@@ -1411,16 +1435,34 @@ class Repository:
     ) -> None:
         """Replace the findings of ``block_ids`` (the blocks that were checked) with
         ``findings``, in one transaction. Every finding must belong to one of those blocks.
-        Dismissals are kept: they hold while the translation is unchanged."""
+        Dismissals are kept: a dismissal survives while the translation is unchanged and the
+        same finding (same block, check and message) is found again."""
         ids = list(dict.fromkeys(block_ids))
         stray = {f.block_id for f in findings} - set(ids)
         if stray:
             raise ValueError(f"findings for blocks that were not checked: {sorted(stray)}")
         stamp = _ts(self.clock())
+        placeholders = _placeholders(len(ids))
 
         def update(conn: sqlite3.Connection) -> None:
             _statuses(conn, ids)
+            # Remember each dismissal together with its finding's message, so it can be
+            # re-attached to the new finding with the same message (per finding, not per
+            # check: two glossary findings in one block keep their own dismissals).
+            saved = conn.execute(
+                f'SELECT d.block_id, d."check", f.message, d.text_hash, d.created_at,'  # noqa: S608
+                f" d.dismissed_by, d.reason, d.engine, d.model, d.job_id"
+                f" FROM qa_dismissals d JOIN qa_findings f ON f.id = d.finding_id"
+                f" WHERE d.block_id IN ({placeholders})",
+                ids,
+            ).fetchall()
             _delete_findings(conn, ids)
+            # Drop dismissals whose finding no longer exists (all now have NULL finding_id).
+            conn.execute(
+                f"DELETE FROM qa_dismissals WHERE block_id IN ({placeholders})"  # noqa: S608
+                " AND finding_id IS NULL",
+                ids,
+            )
             conn.executemany(
                 'INSERT INTO qa_findings (block_id, "check", severity, message, data, created_at)'
                 " VALUES (?, ?, ?, ?, ?, ?)",
@@ -1436,6 +1478,50 @@ class Repository:
                     for f in findings
                 ],
             )
+            # Group the new findings by (block, check, message); each saved dismissal takes
+            # one distinct new finding of its kind, so several same-check findings each keep
+            # their own dismissal.
+            fresh: dict[tuple[str, str, str], list[int]] = {}
+            for fid, bid, check, message in conn.execute(
+                f'SELECT id, block_id, "check", message FROM qa_findings'  # noqa: S608
+                f" WHERE block_id IN ({placeholders}) ORDER BY id",
+                ids,
+            ).fetchall():
+                fresh.setdefault((bid, check, message), []).append(fid)
+            for dismissal in saved:
+                (
+                    bid,
+                    check,
+                    message,
+                    dismissal_text_hash,
+                    created_at,
+                    dismissed_by,
+                    reason,
+                    engine,
+                    model,
+                    job_id,
+                ) = dismissal
+                queue = fresh.get((bid, check, message))
+                if not queue:
+                    continue
+                fid = queue.pop(0)
+                conn.execute(
+                    'INSERT OR IGNORE INTO qa_dismissals (block_id, "check", finding_id,'
+                    " text_hash, created_at, dismissed_by, reason, engine, model, job_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        bid,
+                        check,
+                        fid,
+                        dismissal_text_hash,
+                        created_at,
+                        dismissed_by,
+                        reason,
+                        engine,
+                        model,
+                        job_id,
+                    ),
+                )
 
         await self._write(update)
 
@@ -1526,17 +1612,21 @@ class Repository:
 
         return await self._read(query)
 
-    async def dismiss_finding(self, block_id: str, check: str) -> bool:
-        """Mark the block's ``check`` finding as fine for its current translation (the user's
-        call: it replaces a review dismissal). ``False`` (nothing written) when the block has
-        no such finding. Raises :class:`UnknownBlockError`."""
+    def _check_of(self, conn: sqlite3.Connection, finding_id: int) -> str:
+        row = conn.execute('SELECT "check" FROM qa_findings WHERE id = ?', (finding_id,)).fetchone()
+        return row[0] if row else ""
+
+    async def dismiss_finding(self, block_id: str, finding_id: int) -> bool:
+        """Mark the block's finding ``finding_id`` as fine for its current translation (the
+        user's call: it replaces a review dismissal). ``False`` (nothing written) when the
+        block has no such finding. Raises :class:`UnknownBlockError`."""
         stamp = _ts(self.clock())
 
         def update(conn: sqlite3.Connection) -> bool:
             _statuses(conn, [block_id])
             found = conn.execute(
-                'SELECT 1 FROM qa_findings WHERE block_id = ? AND "check" = ? LIMIT 1',
-                (block_id, check),
+                "SELECT 1 FROM qa_findings WHERE id = ? AND block_id = ? LIMIT 1",
+                (finding_id, block_id),
             ).fetchone()
             row: tuple[str | None] = conn.execute(
                 "SELECT text FROM translations WHERE block_id = ?", (block_id,)
@@ -1545,14 +1635,28 @@ class Repository:
             if found is None or digest is None:
                 return False
             conn.execute(
-                'INSERT INTO qa_dismissals (block_id, "check", text_hash, created_at)'
-                ' VALUES (?, ?, ?, ?) ON CONFLICT (block_id, "check")'
-                " DO UPDATE SET text_hash = excluded.text_hash, created_at = excluded.created_at,"
+                'INSERT INTO qa_dismissals (block_id, "check", finding_id, text_hash, created_at)'
+                " VALUES (?, ?, ?, ?, ?)"
+                ' ON CONFLICT (block_id, "check", finding_id) DO UPDATE SET'
+                " text_hash = excluded.text_hash, created_at = excluded.created_at,"
                 " dismissed_by = 'user', reason = NULL, engine = NULL, model = NULL,"
                 " job_id = NULL",
-                (block_id, check, digest, stamp),
+                (block_id, self._check_of(conn, finding_id), finding_id, digest, stamp),
             )
             return True
+
+        return await self._write(update)
+
+    async def undismiss_finding(self, block_id: str, finding_id: int) -> bool:
+        """Undo a dismissal; ``False`` when there was none. Raises :class:`UnknownBlockError`."""
+
+        def update(conn: sqlite3.Connection) -> bool:
+            _statuses(conn, [block_id])
+            cursor = conn.execute(
+                "DELETE FROM qa_dismissals WHERE block_id = ? AND finding_id = ?",
+                (block_id, finding_id),
+            )
+            return cursor.rowcount > 0
 
         return await self._write(update)
 
@@ -1589,40 +1693,39 @@ class Repository:
                 digest = text_hash(row[0])
                 wrote = False
                 for check, reason in reasons.items():
-                    found = conn.execute(
-                        'SELECT 1 FROM qa_findings WHERE block_id = ? AND "check" = ? LIMIT 1',
+                    # Dismiss every finding of this check type in the block.
+                    findings = conn.execute(
+                        'SELECT id FROM qa_findings WHERE block_id = ? AND "check" = ?',
                         (block_id, check),
-                    ).fetchone()
-                    if found is None:
-                        continue
-                    cursor = conn.execute(
-                        'INSERT INTO qa_dismissals (block_id, "check", text_hash, created_at,'
-                        " dismissed_by, reason, engine, model, job_id)"
-                        " VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?)"
-                        ' ON CONFLICT (block_id, "check") DO UPDATE SET'
-                        " text_hash = excluded.text_hash, created_at = excluded.created_at,"
-                        " dismissed_by = 'review', reason = excluded.reason,"
-                        " engine = excluded.engine, model = excluded.model,"
-                        " job_id = excluded.job_id"
-                        " WHERE qa_dismissals.text_hash != excluded.text_hash",
-                        (block_id, check, digest, stamp, reason, engine, model, job_id),
-                    )
-                    wrote = wrote or cursor.rowcount > 0
+                    ).fetchall()
+                    for (finding_id,) in findings:
+                        cursor = conn.execute(
+                            'INSERT INTO qa_dismissals (block_id, "check", finding_id,'
+                            " text_hash, created_at, dismissed_by, reason, engine, model,"
+                            " job_id)"
+                            ' VALUES (?, ?, ?, ?, ?, "review", ?, ?, ?, ?)'
+                            ' ON CONFLICT (block_id, "check", finding_id) DO UPDATE SET'
+                            " text_hash = excluded.text_hash, created_at = excluded.created_at,"
+                            " dismissed_by = 'review', reason = excluded.reason,"
+                            " engine = excluded.engine, model = excluded.model,"
+                            " job_id = excluded.job_id"
+                            " WHERE qa_dismissals.text_hash != excluded.text_hash",
+                            (
+                                block_id,
+                                check,
+                                finding_id,
+                                digest,
+                                stamp,
+                                reason,
+                                engine,
+                                model,
+                                job_id,
+                            ),
+                        )
+                        wrote = wrote or cursor.rowcount > 0
                 if wrote:
                     written.append(block_id)
             return written
-
-        return await self._write(update)
-
-    async def undismiss_finding(self, block_id: str, check: str) -> bool:
-        """Undo a dismissal; ``False`` when there was none. Raises :class:`UnknownBlockError`."""
-
-        def update(conn: sqlite3.Connection) -> bool:
-            _statuses(conn, [block_id])
-            cursor = conn.execute(
-                'DELETE FROM qa_dismissals WHERE block_id = ? AND "check" = ?', (block_id, check)
-            )
-            return cursor.rowcount > 0
 
         return await self._write(update)
 

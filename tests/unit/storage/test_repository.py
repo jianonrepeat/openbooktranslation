@@ -51,6 +51,13 @@ async def test_blocks_returns_a_document_in_order(repo: Repository) -> None:
     assert (beta.status, beta.translation, beta.attempts) == (S.PENDING, None, 0)
 
 
+async def test_blocks_by_ids_keeps_the_requested_order(repo: Repository) -> None:
+    blocks = await repo.blocks_by_ids([SAMPLE_IDS[2], SAMPLE_IDS[0]])
+    assert list(blocks) == [SAMPLE_IDS[2], SAMPLE_IDS[0]]
+    assert blocks[SAMPLE_IDS[2]].source  # real records, keyed by id
+    assert await repo.blocks_by_ids([]) == {}
+
+
 async def test_blocks_filters_and_paginates(repo: Repository) -> None:
     job = await _job(repo)
     await repo.mark_in_progress([SAMPLE_IDS[1]], job)
