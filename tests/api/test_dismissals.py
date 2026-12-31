@@ -1,4 +1,4 @@
-"""Findings for readers, with data, and dismissals (E12-6)."""
+"""Findings for readers, with data, and dismissals (E12-6, per finding)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,12 @@ from openbooktranslation.storage.project import Project
 from .conftest import Api
 from .test_quality import GAMMA, JSONISH, PLAIN, configure, flag_gamma, translate_all, url
 
-DISMISSAL = f"/blocks/{GAMMA}/dismissals/artifacts"
+
+async def artifacts_finding_id(api: Api, project: Project, block_id: str = GAMMA) -> int:
+    """The id of the block's first (only) finding, which the dismissal URLs target."""
+    block = (await api.client.get(url(project, f"/blocks/{block_id}"))).json()
+    [finding] = block["findings"]
+    return finding["id"]
 
 
 @pytest.fixture
@@ -51,18 +56,21 @@ async def test_a_finding_has_a_reader_message_and_data(api: Api, flagged: Projec
     )
     assert finding["data"] == {"match": '{"text":'}
     assert finding["dismissed"] is False
+    assert isinstance(finding["id"], int)
 
 
 async def test_dismiss_and_undo(api: Api, flagged: Project) -> None:
     before = await counts(api, flagged)
+    finding_id = await artifacts_finding_id(api, flagged)
+    dismissal = f"/blocks/{GAMMA}/dismissals/{finding_id}"
 
-    dismissed = await api.client.put(url(flagged, DISMISSAL))
+    dismissed = await api.client.put(url(flagged, dismissal))
 
     assert dismissed.status_code == 200, dismissed.text
     block = dismissed.json()
     assert block["id"] == GAMMA
     assert [(f["check"], f["dismissed"]) for f in block["findings"]] == [("artifacts", True)]
-    assert (await api.client.put(url(flagged, DISMISSAL))).status_code == 200  # idempotent
+    assert (await api.client.put(url(flagged, dismissal))).status_code == 200  # idempotent
     assert before == dict.fromkeys(before, 1)
     assert await counts(api, flagged) == {
         "blocks": 0,
@@ -76,16 +84,17 @@ async def test_dismiss_and_undo(api: Api, flagged: Project) -> None:
     page = (await api.client.get(url(flagged, "/findings?include_dismissed=true"))).json()
     assert page["items"][0]["dismissed"] is True
 
-    restored = await api.client.delete(url(flagged, DISMISSAL))
+    restored = await api.client.delete(url(flagged, dismissal))
 
     assert restored.status_code == 200
     assert restored.json()["findings"][0]["dismissed"] is False
     assert await counts(api, flagged) == before
-    assert (await api.client.delete(url(flagged, DISMISSAL))).status_code == 200
+    assert (await api.client.delete(url(flagged, dismissal))).status_code == 200
 
 
 async def test_a_dismissal_survives_a_qa_rerun(api: Api, flagged: Project) -> None:
-    await api.client.put(url(flagged, DISMISSAL))
+    finding_id = await artifacts_finding_id(api, flagged)
+    await api.client.put(url(flagged, f"/blocks/{GAMMA}/dismissals/{finding_id}"))
 
     rerun = (await api.client.post(url(flagged, "/qa"))).json()
 
@@ -97,7 +106,8 @@ async def test_a_dismissal_survives_a_qa_rerun(api: Api, flagged: Project) -> No
 
 async def test_an_edit_makes_the_dismissal_lapse(api: Api, flagged: Project) -> None:
     configure(flagged, review={"enabled": True, "llm_pass": False})
-    await api.client.put(url(flagged, DISMISSAL))
+    finding_id = await artifacts_finding_id(api, flagged)
+    await api.client.put(url(flagged, f"/blocks/{GAMMA}/dismissals/{finding_id}"))
 
     # The same text again is still an edit: the finding is back.
     edited = await api.client.patch(url(flagged, f"/blocks/{GAMMA}"), json={"text": JSONISH})
@@ -109,7 +119,8 @@ async def test_an_edit_makes_the_dismissal_lapse(api: Api, flagged: Project) -> 
 
 async def test_a_retranslation_makes_the_dismissal_lapse(api: Api, flagged: Project) -> None:
     configure(flagged, review={"enabled": True, "llm_pass": False})
-    await api.client.put(url(flagged, DISMISSAL))
+    finding_id = await artifacts_finding_id(api, flagged)
+    await api.client.put(url(flagged, f"/blocks/{GAMMA}/dismissals/{finding_id}"))
     api.engine.prefix = '{"x": 1} '
 
     response = await api.client.post(
@@ -122,18 +133,25 @@ async def test_a_retranslation_makes_the_dismissal_lapse(api: Api, flagged: Proj
 
 
 async def test_dismissal_errors(api: Api, flagged: Project) -> None:
-    no_finding = await api.client.put(url(flagged, f"/blocks/{PLAIN}/dismissals/artifacts"))
-    unknown_block = await api.client.put(url(flagged, "/blocks/9999-00000/dismissals/artifacts"))
-    unknown_check = await api.client.put(url(flagged, f"/blocks/{GAMMA}/dismissals/nope"))
-    undo_unknown = await api.client.delete(url(flagged, "/blocks/9999-00000/dismissals/glossary"))
+    finding_id = await artifacts_finding_id(api, flagged)
+    no_finding = await api.client.put(url(flagged, f"/blocks/{PLAIN}/dismissals/{finding_id}"))
+    unknown_block = await api.client.put(
+        url(flagged, f"/blocks/9999-00000/dismissals/{finding_id}")
+    )
+    not_an_id = await api.client.put(url(flagged, f"/blocks/{GAMMA}/dismissals/nope"))
+    undo_unknown_block = await api.client.delete(
+        url(flagged, f"/blocks/9999-00000/dismissals/{finding_id}")
+    )
+    undo_missing = await api.client.delete(url(flagged, f"/blocks/{GAMMA}/dismissals/999999"))
 
     assert (no_finding.status_code, no_finding.json()["error"]["code"]) == (
         404,
         "finding_not_found",
     )
     assert unknown_block.json()["error"]["code"] == "block_not_found"
-    assert unknown_check.status_code == 422
-    assert undo_unknown.status_code == 404
+    assert not_an_id.status_code == 422  # a finding id is an integer, not a check name
+    assert undo_unknown_block.json()["error"]["code"] == "block_not_found"
+    assert undo_missing.status_code == 200  # undoing a non-existent dismissal is a no-op
 
 
 async def test_a_finding_says_who_marked_it_as_fine(api: Api, tmp_path: Path) -> None:
@@ -161,6 +179,6 @@ async def test_a_finding_says_who_marked_it_as_fine(api: Api, tmp_path: Path) ->
         "model": "m",
         "job_id": None,
     }
-    mine = await api.client.put(url(project, f"/blocks/{PLAIN}/dismissals/glossary"))
+    mine = await api.client.put(url(project, f"/blocks/{PLAIN}/dismissals/{finding['id']}"))
     [finding] = mine.json()["findings"]
     assert (finding["dismissal"]["by"], finding["dismissal"]["reason"]) == ("user", None)

@@ -106,7 +106,9 @@ async def test_run_qa_flags_translations_shifted_to_the_next_block(project: Proj
     await repo.replace_findings(
         [SHIP], [Finding(block_id=SHIP, check="meaning", severity="warning", message="m")]
     )
-    assert await repo.dismiss_finding(SHIP, "meaning")
+    [ship] = (await repo.findings_for([SHIP]))[SHIP]
+    assert ship.check == "meaning"
+    assert await repo.dismiss_finding(SHIP, ship.id)
 
     summary = await run_qa(repo, await context_for(project, FakeEmbedder()))
 

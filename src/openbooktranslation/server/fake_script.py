@@ -16,6 +16,8 @@ fake engine::
         "review_suffix": " (reviewed)",
         "review_false_alarms": ["glossary"],
         "book_metadata": {"title": "Fábulas", "authors": ["Esopo"]},
+        "verify_flag_ids": ["0000-00002"],
+        "verify_flag_text": "literal",
     }
 
 ``call`` counts engine calls (translations and JSON requests) over the whole server process
@@ -27,7 +29,9 @@ style notes by default) and the LLM review pass corrects every block it is sent 
 ``review_suffix`` to its translation (no corrections without it): one span edit (E18-3) whose
 quote is the shortest end of the translation that occurs only once in it. A block sent with a
 finding of a check listed in ``review_false_alarms`` is kept as it is instead, and those
-findings are reported as false alarms.
+findings are reported as false alarms. The verify-all pass answers ``ok`` for every block
+except the ones ``verify_flag_ids`` lists or whose translation contains ``verify_flag_text``
+(so the flagged path can be exercised).
 
 The import (and a job, when the import got none) also asks for the book's title and authors in
 the target language (E16): the answer is ``book_metadata`` (none by default, so the library
@@ -118,6 +122,10 @@ class FakeScript(BaseModel):
     """Checks whose findings the review pass calls false alarms (keeping the block as is)."""
     book_metadata: BookMetadataResult | None = None
     """The title and authors suggested in the target language (``None``: no suggestion)."""
+    verify_flag_ids: list[str] = Field(default_factory=list[str])
+    """Block ids the verification pass flags (E2E can cover the flagged path)."""
+    verify_flag_text: str | None = None
+    """Blocks whose translation contains this text are flagged (``None``: none)."""
 
 
 class _Counter:
@@ -142,6 +150,8 @@ class ScriptedFakeEngine(FakeEngine):
         self._review_suffix = script.review_suffix
         self._false_alarms = set(script.review_false_alarms)
         self._book_metadata = script.book_metadata
+        self._verify_flag_ids = set(script.verify_flag_ids)
+        self._verify_flag_text = script.verify_flag_text
 
     def _count_call(self) -> None:
         self._counter.calls += 1
@@ -177,12 +187,24 @@ class ScriptedFakeEngine(FakeEngine):
             payload = {"translations": [r for b in blocks if (r := self._review(b)) is not None]}
         elif schema is VerifyResult:
             blocks = json.loads(user)["blocks"]
-            payload = {"verifications": [{"id": b["id"], "ok": True, "reason": ""} for b in blocks]}
+            payload = {"verifications": [self._verification(b) for b in blocks]}
         else:
             return await super().complete_json(system, user, schema, model=model, effort=effort)
         self.json_calls.append((system, user))
         await self._delay()
         return validate_json_payload(payload, schema)
+
+    def _verification(self, block: dict[str, Any]) -> dict[str, Any]:
+        """The scripted verification of one block: ok, unless the script flags it."""
+        flagged = block["id"] in self._verify_flag_ids or (
+            self._verify_flag_text is not None
+            and self._verify_flag_text in block.get("translation", "")
+        )
+        return {
+            "id": block["id"],
+            "ok": not flagged,
+            "reason": "Scripted flag." if flagged else "",
+        }
 
     def _review(self, block: dict[str, Any]) -> dict[str, Any] | None:
         """The scripted review of one block: false alarms, a correction, or nothing."""

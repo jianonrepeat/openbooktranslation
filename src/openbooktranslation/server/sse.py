@@ -170,6 +170,7 @@ async def job_event_stream(
                 yield HEARTBEAT
                 continue
             ticker.cancel()
+            ticker = None
             event = getter.result()
             getter = None
             if event.job_id != job_id or event.seq <= last_seq:
@@ -298,7 +299,8 @@ async def polish_event_stream(
     Polish and a translate job never run together, so those lifecycle events are the polish
     job's. There is
     no snapshot — polish is short-lived, so a subscriber sees what happens after it connects.
-    The stream ends when the client disconnects or the server shuts down.
+    The stream ends on the polish job's terminal event, when the client disconnects or the
+    server shuts down.
     """
     lifecycle = {
         "job.started",
@@ -319,6 +321,8 @@ async def polish_event_stream(
         accept=lambda event: (
             (event.type == "review.progress" and event.job_id is None) or event.type in lifecycle
         ),
+        # The polish job's end is the stream's end: the frontend unsubscribes then anyway.
+        terminal=lambda event: event.type in TERMINAL_EVENTS,
     ):
         yield message
 
@@ -375,6 +379,7 @@ async def task_event_stream(
                 yield HEARTBEAT
                 continue
             ticker.cancel()
+            ticker = None
             events = getter.result()
             getter = None
             if not events:

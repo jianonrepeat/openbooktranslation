@@ -161,8 +161,8 @@ async def test_batches_finishing_out_of_order_merge_in_reading_order(project: Pr
     assert outcome.style_notes == "Notes of One."
     assert outcome.proposed == 8
     assert [e.term for e in outcome.added] == NAMES
-    # Parallel calls only know the user's glossary.
-    assert all(payload["known_terms"] == ["Mine"] for _, payload, _ in engine.json_log)
+    # Parallel calls only know the user's glossary, with its renderings.
+    assert all(payload["known_terms"] == ["Mine = Meu"] for _, payload, _ in engine.json_log)
 
 
 async def test_at_most_concurrency_calls_are_in_flight(project: Project) -> None:
@@ -185,9 +185,9 @@ async def test_concurrency_one_runs_in_turn_and_chains_the_known_terms(project: 
     known = [payload["known_terms"] for _, payload, _ in engine.json_log]
     assert known == [
         [],
-        ["Zorgan"],
-        ["Zorgan", "Quillon"],
-        ["Zorgan", "Quillon", "Ardeth"],
+        ["Zorgan = Zorgan"],
+        ["Zorgan = Zorgan", "Quillon = Quillon"],
+        ["Zorgan = Zorgan", "Quillon = Quillon", "Ardeth = Ardeth"],
     ]
 
 

@@ -137,26 +137,25 @@ async def list_findings(
     )
 
 
-DISMISSAL_PATH = "/projects/{slug}/blocks/{block_id}/dismissals/{check}"
+DISMISSAL_PATH = "/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}"
 
 
 @router.put(DISMISSAL_PATH)
-async def dismiss_finding(project: ProjectDep, block_id: str, check: CheckName) -> BlockOut:
-    """Mark the block's ``check`` finding as fine. It stays dismissed while the translation
-    is unchanged (re-running QA keeps it); editing or retranslating the block makes it lapse.
-    Dismissed findings keep ``dismissed: true`` on the block and are left out of finding
-    counts and filters. 404 ``finding_not_found`` when the block has no such finding."""
-    if not await project.repo.dismiss_finding(block_id, check):
-        raise ApiError(
-            404, "finding_not_found", f"block {block_id} has no {check} finding to dismiss"
-        )
+async def dismiss_finding(project: ProjectDep, block_id: str, finding_id: int) -> BlockOut:
+    """Mark the block's finding ``finding_id`` as fine. It stays dismissed while the
+    translation is unchanged (re-running QA keeps it); editing or retranslating the block
+    makes it lapse. Dismissed findings keep ``dismissed: true`` on the block and are left out
+    of finding counts and filters. 404 ``finding_not_found`` when the block has no such
+    finding."""
+    if not await project.repo.dismiss_finding(block_id, finding_id):
+        raise ApiError(404, "finding_not_found", f"block {block_id} has no finding {finding_id}")
     return await block_out(project, block_id)
 
 
 @router.delete(DISMISSAL_PATH)
-async def undismiss_finding(project: ProjectDep, block_id: str, check: CheckName) -> BlockOut:
+async def undismiss_finding(project: ProjectDep, block_id: str, finding_id: int) -> BlockOut:
     """Undo a dismissal (nothing happens when there is none)."""
-    await project.repo.undismiss_finding(block_id, check)
+    await project.repo.undismiss_finding(block_id, finding_id)
     return await block_out(project, block_id)
 
 

@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from openbooktranslation.pipeline.config import PipelineConfig, valid_output_formats
+from openbooktranslation.pipeline.config import (
+    AUTO_LANGUAGE,
+    PipelineConfig,
+    valid_output_formats,
+)
+from openbooktranslation.pipeline.glossary import count_occurrences
+from openbooktranslation.pipeline.glossary_recommendations import refine_glossary
 from openbooktranslation.server.errors import ERROR_RESPONSES, ApiError, FieldError
-from openbooktranslation.server.schemas import GlossaryDoc
-from openbooktranslation.server.state import ProjectDep
+from openbooktranslation.server.schemas import (
+    CountsOut,
+    GlossaryDoc,
+    GlossaryRefineCandidate,
+    RefineOut,
+)
+from openbooktranslation.server.state import ProjectDep, StateDep
+from openbooktranslation.storage.project import Project
 
 router = APIRouter(tags=["configuration"], responses=ERROR_RESPONSES)
 
@@ -56,3 +68,48 @@ async def put_glossary(project: ProjectDep, glossary: GlossaryDoc) -> GlossaryDo
         seen[key] = index
     project.save_glossary(glossary.entries)
     return GlossaryDoc(entries=project.load_glossary())
+
+
+async def _book_texts(project: Project) -> list[str]:
+    """All block source text of the project's book, in reading order."""
+    return await project.repo.book_texts()
+
+
+@router.get("/projects/{slug}/glossary/counts")
+async def glossary_counts(project: ProjectDep) -> CountsOut:
+    """How many times each glossary term occurs in the book (whole word, case-insensitive)."""
+    glossary = project.load_glossary()
+    counts = count_occurrences(glossary, await _book_texts(project))
+    return CountsOut(counts=counts)
+
+
+@router.post("/projects/{slug}/glossary/recommend")
+async def glossary_recommend(project: ProjectDep, state: StateDep) -> RefineOut:
+    """Refine the glossary: add similar entries, refine existing notes, remove redundancies.
+
+    For every existing glossary entry, the engine proposes additions (new similar terms that
+    occur in the book), refinements (note only — translations are never touched), and
+    removals (redundant entries). Each candidate carries its occurrence count. Nothing is
+    added, changed, or removed: the caller chooses which to stage via ``PUT .../glossary``.
+    409 ``job_running`` while an analysis runs (it rewrites the glossary).
+    """
+    if state.manager.is_analyzing(project):
+        raise ApiError(
+            409, "job_running", "an analysis is running: wait for it to end, then try again"
+        )
+    config = project.load_pipeline()
+    engine = state.registry.get(config.engine.id).create()
+    info = await project.repo.project_info()
+    glossary = project.load_glossary()
+    candidates = await refine_glossary(
+        engine,
+        glossary,
+        await _book_texts(project),
+        info.source_language or AUTO_LANGUAGE,
+        config.target_language,
+        model=config.engine.model,
+        effort=config.engine.effort,
+    )
+    return RefineOut(
+        candidates=[GlossaryRefineCandidate.model_validate(c.model_dump()) for c in candidates]
+    )

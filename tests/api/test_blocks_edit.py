@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from openbooktranslation.engines.base import TranslationRequest, render_user_message
 from openbooktranslation.engines.errors import AuthRequired, EngineUnavailable, RateLimited
-from openbooktranslation.pipeline.jobs import JobSpec
+from openbooktranslation.pipeline.jobs import JobSpec, VerifyOutcome
 from openbooktranslation.pipeline.stages.verify import VerificationAnswer, VerifyResult
 from openbooktranslation.storage.project import Project
 
@@ -562,6 +564,34 @@ async def test_verify_reports_partial_failure(api: Api, tmp_path: Path) -> None:
     assert {b["id"]: b["status"] for b in body["blocks"]} == {BOLD: "done"}
     by_block = await project.repo.verifications_for([BOLD, PLAIN])
     assert set(by_block) == {BOLD}
+
+
+async def test_verify_passes_the_batch_timeout(
+    api: Api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verify route bounds the batch (``timeout x chunks`` -> 504 in the manager); a hung
+    engine request must not hold the project lock forever."""
+    project = await api.import_md(tmp_path)
+    await translate_all(api, project)
+    await _make_verifiable(project, [BOLD])
+    manager = api.app.state.obt.manager  # type: ignore[attr-defined]
+    captured: dict[str, float | None] = {}
+
+    async def spy(
+        _manager: object,
+        project: Project,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> VerifyOutcome:
+        captured["timeout"] = timeout
+        return VerifyOutcome(verified=[], failed=[])
+
+    monkeypatch.setattr(type(manager), "verify_corrected", spy)
+
+    response = await api.client.post(f"/api/projects/{project.slug}/blocks/verify")
+
+    assert response.status_code == 200, response.text
+    assert captured["timeout"] == api.app.state.obt.options.retranslate_timeout  # type: ignore[attr-defined]
 
 
 async def test_verify_is_a_409_while_a_job_runs(api: Api, tmp_path: Path) -> None:

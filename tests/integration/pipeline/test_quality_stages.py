@@ -151,7 +151,7 @@ async def test_analysis_merges_terms_and_stores_style_notes(md_project: Project)
     assert (await md_project.repo.project_info()).analyzed_at == FIXED_NOW
     assert outcome.sampled_blocks == 7
     payload = json_payload(engine)
-    assert payload["known_terms"] == ["Alpha"]
+    assert payload["known_terms"] == ["Alpha = Alfa"]
     assert [c["title"] for c in payload["chapters"]] == ["One", "Two"]
     assert "Alpha bold word." in payload["chapters"][0]["text"]
     system = engine.json_calls[0][0]
@@ -443,8 +443,8 @@ async def test_a_batching_engine_analyzes_chapter_by_chapter(md_project: Project
     first, second = json_payload(engine, 0), json_payload(engine, 1)
     assert [c["title"] for c in first["chapters"]] == ["One"]
     assert [c["title"] for c in second["chapters"]] == ["Two"]
-    assert first["known_terms"] == ["Alpha"]
-    assert second["known_terms"] == ["Alpha", "Beta", "Gamma"]
+    assert first["known_terms"] == ["Alpha = Alfa"]
+    assert second["known_terms"] == ["Alpha = Alfa", "Beta = BETA", "Gamma = GAMMA"]
     assert engine.json_calls[0][0] == engine.json_calls[1][0]  # the same system prompt
 
 
@@ -906,7 +906,9 @@ async def test_the_review_requires_the_books_dialogue_style(md_project: Project)
 
 async def test_dismissed_findings_are_not_counted_nor_sent(md_project: Project) -> None:
     job = await flagged_project(md_project)
-    assert await md_project.repo.dismiss_finding(DELTA, "glossary")
+    [delta] = (await md_project.repo.findings_for([DELTA]))[DELTA]
+    assert delta.check == "glossary"
+    assert await md_project.repo.dismiss_finding(DELTA, delta.id)
 
     summary = await run_qa(md_project.repo, await review_context(md_project))
     engine = scripted(answer(reviewed(BETA, BETA_FIX)))
@@ -920,7 +922,9 @@ async def test_dismissed_findings_are_not_counted_nor_sent(md_project: Project) 
 
 async def test_dismissed_findings_are_not_shown_to_the_reviewer(md_project: Project) -> None:
     await flagged_project(md_project)
-    await md_project.repo.dismiss_finding(DELTA, "glossary")
+    [delta] = (await md_project.repo.findings_for([DELTA]))[DELTA]
+    assert delta.check == "glossary"
+    await md_project.repo.dismiss_finding(DELTA, delta.id)
     set_stages(md_project, review={"llm_scope": "all"})
     engine = scripted(answer(), answer())
 
@@ -971,7 +975,9 @@ async def test_false_alarms_mark_findings_as_fine_with_a_record(md_project: Proj
     assert (await md_project.repo.get_block(BETA)).translation == "[pt] Beta paragraph."
     # A resumed job does not send it again; the user can still undo it.
     assert BETA in await md_project.repo.revised_in_job(job)
-    assert await md_project.repo.undismiss_finding(BETA, "glossary") is True
+    [beta] = (await md_project.repo.findings_for([BETA]))[BETA]
+    assert beta.check == "glossary"
+    assert await md_project.repo.undismiss_finding(BETA, beta.id) is True
     assert (await md_project.repo.finding_summary()).total == 2
 
 

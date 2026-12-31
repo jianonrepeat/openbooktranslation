@@ -26,6 +26,7 @@ from openbooktranslation.pipeline.stages.review import (
     ReviewedBlock,
     ReviewResult,
 )
+from openbooktranslation.pipeline.stages.verify import VerifyResult
 from openbooktranslation.server import ServerOptions, create_app
 from openbooktranslation.server.fake_script import (
     FAKE_SCRIPT_ENV,
@@ -106,6 +107,29 @@ async def test_the_script_options_apply() -> None:
     assert (await FakeEngineFactory(custom)(CONFIG).translate(request())).translations == {
         "b1": ">> Hello"
     }
+
+
+async def test_the_verify_request_can_flag_scripted_blocks() -> None:
+    """E2E can cover the flagged path: ids to flag, or blocks whose translation has a text."""
+    script = FakeScript.model_validate({"verify_flag_ids": ["b2"], "verify_flag_text": "bad"})
+    engine = FakeEngineFactory(script)(CONFIG)
+    verify = json.dumps(
+        {
+            "blocks": [
+                {"id": "b1", "source": "Hi", "before": "Oi", "translation": "Oi (ok)"},
+                {"id": "b2", "source": "Yo", "before": "Ei", "translation": "Ei (ok)"},
+                {"id": "b3", "source": "No", "before": "Nao", "translation": "bad wording"},
+            ]
+        }
+    )
+
+    result = await engine.complete_json("s", verify, VerifyResult)
+
+    assert [(v.id, v.ok, v.reason) for v in result.verifications] == [
+        ("b1", True, ""),
+        ("b2", False, "Scripted flag."),
+        ("b3", False, "Scripted flag."),
+    ]
 
 
 async def test_json_requests_answer_the_quality_stages() -> None:

@@ -108,9 +108,11 @@ async def retranslate_blocks(
     )
     failed = set(outcome.failed)
     await recheck(project, [block_id for block_id in ids if block_id not in failed])
-    records = [await project.repo.get_block(block_id) for block_id in ids]
+    records = await project.repo.blocks_by_ids(ids)
     return RetranslateBlocksOut(
-        blocks=await blocks_out(project, records),
+        blocks=await blocks_out(
+            project, [records[block_id] for block_id in ids if block_id in records]
+        ),
         failed=outcome.failed,
         error=outcome.error,
         job=JobOut.of(outcome.job),
@@ -120,6 +122,7 @@ async def retranslate_blocks(
 @router.post(
     "/projects/{slug}/blocks/verify",
     responses={
+        409: {"model": ErrorResponse, "description": "A job is already running"},
         429: {"model": ErrorResponse, "description": "The engine is rate limited"},
         503: {"model": ErrorResponse, "description": "The engine needs a sign-in"},
         504: {"model": ErrorResponse, "description": "Timed out"},
@@ -133,10 +136,12 @@ async def verify_blocks(project: ProjectDep, state: StateDep) -> VerifyBlocksOut
     409 while a job runs. Partial failures return 200 with the unverified block ids in
     ``failed`` and the first error in ``error``.
     """
-    outcome = await state.manager.verify_corrected(project)
-    blocks = [await project.repo.get_block(block_id) for block_id in outcome.verified]
+    outcome = await state.manager.verify_corrected(
+        project, timeout=state.options.retranslate_timeout
+    )
+    blocks = await project.repo.blocks_by_ids(outcome.verified)
     return VerifyBlocksOut(
-        blocks=await blocks_out(project, blocks),
+        blocks=await blocks_out(project, [blocks[b] for b in outcome.verified if b in blocks]),
         failed=outcome.failed,
         error=outcome.error,
     )

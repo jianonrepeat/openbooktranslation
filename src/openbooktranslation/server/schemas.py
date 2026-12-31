@@ -532,8 +532,8 @@ class FindingOut(BaseModel):
     placeholders); ``untranslated`` {detected_language} (``null``: the text is identical to
     the original); ``artifacts`` {match}. Empty for findings stored before E12."""
     dismissed: bool = False
-    """Marked as fine for the current translation: by the user (``PUT .../dismissals/{check}``)
-    or by the LLM review pass (see ``dismissal``)."""
+    """Marked as fine for the current translation: by the user (``PUT
+    .../dismissals/{finding_id}``) or by the LLM review pass (see ``dismissal``)."""
     dismissal: DismissalOut | None = None
     """Who marked it as fine, and why; ``null`` while it is not dismissed."""
     created_at: datetime
@@ -725,6 +725,38 @@ class VerificationPage(BaseModel):
 
 class GlossaryDoc(_In):
     entries: list[GlossaryEntry]
+
+
+class GlossaryRefineCandidate(BaseModel):
+    """One actionable glossary refinement the user can select."""
+
+    kind: Literal["add", "refine", "remove"]
+    """What kind of change this candidate represents."""
+    source_term: str = ""
+    """For ``add``: the entry this is derived from. For ``refine``/``remove``: the entry itself."""
+    term: str = ""
+    """The source-language term (new term for ``add``, existing term for ``refine``/``remove``)."""
+    translation: str = ""
+    """Proposed translation (for ``add`` only)."""
+    note: str = ""
+    """Proposed note (for ``add``/``refine``)."""
+    reason: str = ""
+    """Why this change is suggested."""
+    count: int = 0
+    """Occurrences of ``term`` in the book text. 0 means removal is safe."""
+    current_translation: str = ""
+    """For ``refine``/``remove``: the entry's current translation."""
+    current_note: str = ""
+    """For ``refine``/``remove``: the entry's current note."""
+
+
+class RefineOut(BaseModel):
+    candidates: list[GlossaryRefineCandidate]
+
+
+class CountsOut(BaseModel):
+    counts: dict[str, int]
+    """How many times each glossary term occurs in the book, keyed by term as stored."""
 
 
 class StartJobIn(_In):
