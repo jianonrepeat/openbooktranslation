@@ -117,7 +117,9 @@ function ReviewTools({
   onVerifyDone: (done: boolean) => void
   verifyDone: boolean
 }) {
-  const { filter, query, issues, showChanges } = useReviewStore(useShallow((s) => ({ filter: s.filter, query: s.query, issues: s.issues, showChanges: s.showChanges })))
+  const { filter, query, issues, showChanges } = useReviewStore(
+    useShallow((s) => ({ filter: s.filter, query: s.query, issues: s.issues, showChanges: s.showChanges })),
+  )
   const [checking, setChecking] = useState(false)
   const [working, setWorking] = useState(false)
   const [verifyProgress, setVerifyProgress] = useState<{ done: number; total: number } | null>(null)
@@ -235,50 +237,17 @@ function ReviewTools({
     }
   }
 
-  const undoConfirmAll = async () => {
+  const undoAll = async (by: 'user' | 'review') => {
     if (running || working) return
     setWorking(true)
     setConfirmProgress(null)
-    let done = 0
-    let total = 0
     try {
-      // Load every confirmed block, chapter by chapter, page by page.
-      const docs = book.documents
-      const confirmedBlockIds: string[] = []
-      for (const doc of docs) {
-        let offset = 0
-        for (;;) {
-          const page = await api.blocks(book.slug, doc.idx, {
-            check: 'any',
-            confirmed: true,
-            include_dismissed: true,
-            offset,
-            limit: 500,
-          })
-          for (const b of page.items) {
-            total += 1
-            confirmedBlockIds.push(b.id)
-          }
-          if (page.items.length < 500 || page.items.length === 0) break
-          offset += page.items.length
-        }
-      }
-
-      for (const blockId of confirmedBlockIds) {
-        // Re-fetch the block to get its findings with dismissal info.
-        const b = await api.block(book.slug, blockId)
-        for (const f of b.findings) {
-          if (f.dismissed && f.dismissal?.by === 'review') {
-            try {
-              await reviewApi.undismiss(book.slug, blockId, f.check)
-              done += 1
-            } catch {
-              // The client showed the server's message.
-            }
-            setConfirmProgress({ done, total })
-          }
-        }
-      }
+      const { done, total } = await reviewApi.undoAllDismissals(
+        book.slug,
+        book.documents.map((d) => d.idx),
+        by,
+        setConfirmProgress,
+      )
 
       if (done === 0 && total === 0) {
         toast(getT().review.confirmNothing)
@@ -296,6 +265,9 @@ function ReviewTools({
       setConfirmProgress(null)
     }
   }
+
+  const undoConfirmAll = () => undoAll('review')
+  const undoFineAll = () => undoAll('user')
   const count = (n: number) => <span className="text-[0.78rem] text-faint tabular">{n}</span>
   const percent = (done: number, total: number) => Math.floor((done / Math.max(1, total)) * 100)
   const items: { value: ReviewFilter; label: ReactNode }[] = [
@@ -310,6 +282,7 @@ function ReviewTools({
     },
     { value: 'corrected', label: t.filters.corrected },
     { value: 'confirmed', label: t.filters.confirmed },
+    { value: 'fine', label: t.filters.fine },
     {
       value: 'edited',
       label: (
@@ -412,6 +385,17 @@ function ReviewTools({
           <TooltipContent>{t.undoConfirmAllHint}</TooltipContent>
         </Tooltip>
       )}
+      {filter === 'fine' && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="sm" onClick={() => void undoFineAll()} disabled={running || working}>
+              {working ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+              {working ? t.unconfirmingAll : t.undoFineAll}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t.undoFineAllHint}</TooltipContent>
+        </Tooltip>
+      )}
       {confirmProgress && (
         <div className="mt-2 w-[18rem] flex-col gap-1">
           <div className="flex justify-between text-[0.78rem] text-faint">
@@ -461,7 +445,15 @@ interface Group {
 function Review({ book, reload, verifyDone }: { book: ProjectOut; reload: () => Promise<ProjectOut | null>; verifyDone: boolean }) {
   const slug = book.slug
   const { filter, query, chapters, issues, busy, generation, showChanges } = useReviewStore(
-    useShallow((s) => ({ filter: s.filter, query: s.query, chapters: s.chapters, issues: s.issues, busy: s.busy, generation: s.generation, showChanges: s.showChanges })),
+    useShallow((s) => ({
+      filter: s.filter,
+      query: s.query,
+      chapters: s.chapters,
+      issues: s.issues,
+      busy: s.busy,
+      generation: s.generation,
+      showChanges: s.showChanges,
+    })),
   )
   const running = book.latest_job?.status === 'running'
   const engine = useEngineModels(book.engine.id)
@@ -620,7 +612,15 @@ function Review({ book, reload, verifyDone }: { book: ProjectOut; reload: () => 
   const undismiss = useCallback(
     async (b: BlockOut, f: FindingOut) => {
       try {
-        changed(await reviewApi.undismiss(slug, b.id, f.check))
+        const block = await reviewApi.undismiss(slug, b.id, f.id)
+        changed(block)
+        // The DELETE is a no-op (200) when its finding id is gone — e.g. a QA rerun while
+        // the toast was up recreated the findings with new ids, the dismissal carried over.
+        // If the same check+message is still marked fine by the user, undo that one instead.
+        const recreated = block.findings.find(
+          (x) => x.id !== f.id && x.check === f.check && x.message === f.message && x.dismissed && x.dismissal?.by === 'user',
+        )
+        if (recreated) changed(await reviewApi.undismiss(slug, b.id, recreated.id))
       } catch {
         // The client showed the server's message.
       }
@@ -631,7 +631,7 @@ function Review({ book, reload, verifyDone }: { book: ProjectOut; reload: () => 
   const dismiss = useCallback(
     async (b: BlockOut, f: FindingOut) => {
       try {
-        changed(await reviewApi.dismiss(slug, b.id, f.check))
+        changed(await reviewApi.dismiss(slug, b.id, f.id))
         const r = getT().review
         toast(r.markedFine(CHECK_LABELS[f.check]), { action: { label: r.undo, onClick: () => void undismiss(b, f) } })
       } catch {
@@ -950,7 +950,9 @@ function EmptyList({ filter, query }: { filter: ReviewFilter; query: string }) {
           ? { title: e.failed, body: e.failedBody }
           : filter === 'corrected'
             ? { title: e.corrected, body: e.correctedBody }
-            : { title: e.all, body: e.allBody }
+            : filter === 'fine'
+              ? { title: e.fine, body: e.fineBody }
+              : { title: e.all, body: e.allBody }
   return (
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="py-24 text-center">
       {filter === 'attention' && !query.trim() && (

@@ -3427,7 +3427,7 @@
             }
           },
           "409": {
-            "description": "Conflict",
+            "description": "A job is already running",
             "content": {
               "application/json": {
                 "schema": {
@@ -4324,6 +4324,152 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GlossaryDoc"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{slug}/glossary/counts": {
+      "get": {
+        "tags": [
+          "configuration"
+        ],
+        "summary": "Glossary Counts",
+        "description": "How many times each glossary term occurs in the book (whole word, case-insensitive).",
+        "operationId": "glossary_counts",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CountsOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{slug}/glossary/recommend": {
+      "post": {
+        "tags": [
+          "configuration"
+        ],
+        "summary": "Glossary Recommend",
+        "description": "Refine the glossary: add similar entries, refine existing notes, remove redundancies.\n\nFor every existing glossary entry, the engine proposes additions (new similar terms that\noccur in the book), refinements (note only — translations are never touched), and\nremovals (redundant entries). Each candidate carries its occurrence count. Nothing is\nadded, changed, or removed: the caller chooses which to stage via ``PUT .../glossary``.\n409 ``job_running`` while an analysis runs (it rewrites the glossary).",
+        "operationId": "glossary_recommend",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefineOut"
                 }
               }
             }
@@ -6457,13 +6603,13 @@
         }
       }
     },
-    "/api/projects/{slug}/blocks/{block_id}/dismissals/{check}": {
+    "/api/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}": {
       "put": {
         "tags": [
           "quality"
         ],
         "summary": "Dismiss Finding",
-        "description": "Mark the block's ``check`` finding as fine. It stays dismissed while the translation\nis unchanged (re-running QA keeps it); editing or retranslating the block makes it lapse.\nDismissed findings keep ``dismissed: true`` on the block and are left out of finding\ncounts and filters. 404 ``finding_not_found`` when the block has no such finding.",
+        "description": "Mark the block's finding ``finding_id`` as fine. It stays dismissed while the\ntranslation is unchanged (re-running QA keeps it); editing or retranslating the block\nmakes it lapse. Dismissed findings keep ``dismissed: true`` on the block and are left out\nof finding counts and filters. 404 ``finding_not_found`` when the block has no such\nfinding.",
         "operationId": "dismiss_finding",
         "parameters": [
           {
@@ -6476,22 +6622,12 @@
             }
           },
           {
-            "name": "check",
+            "name": "finding_id",
             "in": "path",
             "required": true,
             "schema": {
-              "enum": [
-                "placeholders",
-                "length_ratio",
-                "untranslated",
-                "glossary",
-                "artifacts",
-                "dialogue",
-                "meaning",
-                "alignment"
-              ],
-              "type": "string",
-              "title": "Check"
+              "type": "integer",
+              "title": "Finding Id"
             }
           },
           {
@@ -6575,22 +6711,12 @@
             }
           },
           {
-            "name": "check",
+            "name": "finding_id",
             "in": "path",
             "required": true,
             "schema": {
-              "enum": [
-                "placeholders",
-                "length_ratio",
-                "untranslated",
-                "glossary",
-                "artifacts",
-                "dialogue",
-                "meaning",
-                "alignment"
-              ],
-              "type": "string",
-              "title": "Check"
+              "type": "integer",
+              "title": "Finding Id"
             }
           },
           {
@@ -7662,6 +7788,22 @@
         "additionalProperties": false,
         "type": "object",
         "title": "ContextConfig"
+      },
+      "CountsOut": {
+        "properties": {
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "counts"
+        ],
+        "title": "CountsOut"
       },
       "CoverOut": {
         "properties": {
@@ -8788,6 +8930,65 @@
           "translation"
         ],
         "title": "GlossaryEntry"
+      },
+      "GlossaryRefineCandidate": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "add",
+              "refine",
+              "remove"
+            ],
+            "title": "Kind"
+          },
+          "source_term": {
+            "type": "string",
+            "title": "Source Term",
+            "default": ""
+          },
+          "term": {
+            "type": "string",
+            "title": "Term",
+            "default": ""
+          },
+          "translation": {
+            "type": "string",
+            "title": "Translation",
+            "default": ""
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count",
+            "default": 0
+          },
+          "current_translation": {
+            "type": "string",
+            "title": "Current Translation",
+            "default": ""
+          },
+          "current_note": {
+            "type": "string",
+            "title": "Current Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "title": "GlossaryRefineCandidate",
+        "description": "One actionable glossary refinement the user can select."
       },
       "HealthOut": {
         "properties": {
@@ -10255,6 +10456,22 @@
         ],
         "title": "RecommendedModelOut",
         "description": "The model the app offers to download first."
+      },
+      "RefineOut": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/GlossaryRefineCandidate"
+            },
+            "type": "array",
+            "title": "Candidates"
+          }
+        },
+        "type": "object",
+        "required": [
+          "candidates"
+        ],
+        "title": "RefineOut"
       },
       "RestartOut": {
         "properties": {

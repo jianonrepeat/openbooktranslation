@@ -4,21 +4,11 @@
  * and undo it, and every open finding of the book.
  */
 import { api, call, client, type CallOptions } from '@/lib/api/client'
-import type {
-  BlockOut,
-  CheckName,
-  DocumentOut,
-  FindingOut,
-  JobOut,
-  RetranslateBlocksOut,
-  VerificationItem,
-  VerificationPage,
-  VerifyBlocksOut,
-} from '@/lib/api/types'
+import type { BlockOut, DocumentOut, FindingOut, JobOut, RetranslateBlocksOut, VerificationItem, VerificationPage, VerifyBlocksOut } from '@/lib/api/types'
 import { chapterMayMatch, filterQueries, mergeBySeq, needsAttention, type BlockQuery, type IssueIndex } from '@/lib/reviewFilter'
 
 const atBlock = (slug: string, blockId: string) => ({ params: { path: { slug, block_id: blockId } } })
-const atDismissal = (slug: string, blockId: string, check: CheckName) => ({ params: { path: { slug, block_id: blockId, check } } })
+const atDismissal = (slug: string, blockId: string, findingId: number) => ({ params: { path: { slug, block_id: blockId, finding_id: findingId } } })
 
 /** A whole filtered listing is small: load it in pages this big. */
 const BLOCKS_PAGE = 500
@@ -43,13 +33,61 @@ export const reviewApi = {
   retranslateAll: (slug: string, blockIds: readonly string[], force = false, o?: CallOptions): Promise<RetranslateBlocksOut> =>
     call(() => client.POST('/api/projects/{slug}/blocks/retranslate', { params: { path: { slug } }, body: { block_ids: [...blockIds], force } }), o),
 
-  /** Mark the block's `check` finding as fine; answers with the block. */
-  dismiss: (slug: string, blockId: string, check: CheckName, o?: CallOptions): Promise<BlockOut> =>
-    call(() => client.PUT('/api/projects/{slug}/blocks/{block_id}/dismissals/{check}', atDismissal(slug, blockId, check)), o),
+  /** Mark the block's finding `findingId` as fine; answers with the block. */
+  dismiss: (slug: string, blockId: string, findingId: number, o?: CallOptions): Promise<BlockOut> =>
+    call(() => client.PUT('/api/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}', atDismissal(slug, blockId, findingId)), o),
 
   /** Undo `dismiss`; answers with the block. */
-  undismiss: (slug: string, blockId: string, check: CheckName, o?: CallOptions): Promise<BlockOut> =>
-    call(() => client.DELETE('/api/projects/{slug}/blocks/{block_id}/dismissals/{check}', atDismissal(slug, blockId, check)), o),
+  undismiss: (slug: string, blockId: string, findingId: number, o?: CallOptions): Promise<BlockOut> =>
+    call(() => client.DELETE('/api/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}', atDismissal(slug, blockId, findingId)), o),
+
+  /**
+   * Undo every dismissal of one kind, page by page: the block listing already carries each
+   * finding's dismissal, so no block is fetched one by one. `done` and `total` (reported via
+   * `onProgress`) count findings. `confirmed: true` narrows the review's dismissals
+   * server-side; the user's have no server filter, so every block with a finding is scanned.
+   */
+  undoAllDismissals: async (
+    slug: string,
+    documentIdxs: readonly number[],
+    by: 'user' | 'review',
+    onProgress: (progress: { done: number; total: number }) => void,
+    o?: CallOptions,
+  ): Promise<{ done: number; total: number }> => {
+    // First collect every target, so `total` is final before the first undo reports
+    // progress (the listing pages carry each finding's dismissal already).
+    const targets: { blockId: string; findingId: number }[] = []
+    for (const idx of documentIdxs) {
+      let offset = 0
+      for (;;) {
+        const page = await api.blocks(slug, idx, {
+          check: 'any',
+          ...(by === 'review' ? { confirmed: true } : {}),
+          include_dismissed: true,
+          offset,
+          limit: FINDINGS_PAGE,
+        })
+        for (const b of page.items) {
+          for (const f of b.findings) {
+            if (f.dismissed && f.dismissal?.by === by) targets.push({ blockId: b.id, findingId: f.id })
+          }
+        }
+        if (page.items.length === 0 || page.items.length < FINDINGS_PAGE) break
+        offset += page.items.length
+      }
+    }
+    let done = 0
+    for (const { blockId, findingId } of targets) {
+      try {
+        await reviewApi.undismiss(slug, blockId, findingId, o)
+        done += 1
+      } catch {
+        // The client showed the server's message; the toast reports the misses.
+      }
+      onProgress({ done, total: targets.length })
+    }
+    return { done, total: targets.length }
+  },
 
   /** Every open (not dismissed) finding of the book, page by page. */
   openFindings: async (slug: string, o?: CallOptions): Promise<FindingOut[]> => {

@@ -87,6 +87,28 @@ async function open(path = `/books/${SLUG}`) {
 const bookBar = () => screen.getByRole('progressbar', { name: 'Book translated' })
 const reviewBar = () => screen.getByRole('progressbar', { name: 'Book reviewed' })
 
+it('stops watching a polish job that is cancelled', async () => {
+  api(
+    {
+      [`POST ${BASE}/polish`]: job({ id: 9, status: 'running' }),
+      [`GET ${BASE}/jobs/9`]: job({ id: 9, status: 'running' }),
+    },
+    translatedBook(),
+  )
+  const view = await open()
+  snapshot(job())
+  emit(event('job.completed', {}))
+
+  await view.user.click(screen.getByRole('button', { name: /Re-polish book/ }))
+  await waitFor(() => expect(MockEventSource.instances.some((s) => s.url.includes('/polish/events'))).toBe(true))
+  const source = MockEventSource.instances.find((s) => s.url.includes('/polish/events'))!
+
+  act(() => source.emit('job.cancelled', { type: 'job.cancelled', project: SLUG, job_id: 9, seq: 1, at: '2026-12-04T10:00:00Z', data: {} }))
+
+  expect(source.readyState).toBe(MockEventSource.CLOSED)
+  expect(await screen.findByText(/Polish stopped/)).toBeInTheDocument()
+})
+
 /** The book with every paragraph translated (its latest job still running, e.g. in review). */
 const translatedBook = (overrides: Partial<ProjectOut> = {}) =>
   project({

@@ -945,6 +945,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/glossary/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Glossary Counts
+         * @description How many times each glossary term occurs in the book (whole word, case-insensitive).
+         */
+        get: operations["glossary_counts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/glossary/recommend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Glossary Recommend
+         * @description Refine the glossary: add similar entries, refine existing notes, remove redundancies.
+         *
+         *     For every existing glossary entry, the engine proposes additions (new similar terms that
+         *     occur in the book), refinements (note only — translations are never touched), and
+         *     removals (redundant entries). Each candidate carries its occurrence count. Nothing is
+         *     added, changed, or removed: the caller chooses which to stage via ``PUT .../glossary``.
+         *     409 ``job_running`` while an analysis runs (it rewrites the glossary).
+         */
+        post: operations["glossary_recommend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/jobs": {
         parameters: {
             query?: never;
@@ -1337,7 +1383,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{slug}/blocks/{block_id}/dismissals/{check}": {
+    "/api/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -1347,10 +1393,11 @@ export interface paths {
         get?: never;
         /**
          * Dismiss Finding
-         * @description Mark the block's ``check`` finding as fine. It stays dismissed while the translation
-         *     is unchanged (re-running QA keeps it); editing or retranslating the block makes it lapse.
-         *     Dismissed findings keep ``dismissed: true`` on the block and are left out of finding
-         *     counts and filters. 404 ``finding_not_found`` when the block has no such finding.
+         * @description Mark the block's finding ``finding_id`` as fine. It stays dismissed while the
+         *     translation is unchanged (re-running QA keeps it); editing or retranslating the block
+         *     makes it lapse. Dismissed findings keep ``dismissed: true`` on the block and are left out
+         *     of finding counts and filters. 404 ``finding_not_found`` when the block has no such
+         *     finding.
          */
         put: operations["dismiss_finding"];
         post?: never;
@@ -1674,6 +1721,13 @@ export interface components {
              * @default 2
              */
             similar_blocks: number;
+        };
+        /** CountsOut */
+        CountsOut: {
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
         };
         /** CoverOut */
         CoverOut: {
@@ -2131,6 +2185,57 @@ export interface components {
              * @enum {string}
              */
             source: "user" | "analyze";
+        };
+        /**
+         * GlossaryRefineCandidate
+         * @description One actionable glossary refinement the user can select.
+         */
+        GlossaryRefineCandidate: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "add" | "refine" | "remove";
+            /**
+             * Source Term
+             * @default
+             */
+            source_term: string;
+            /**
+             * Term
+             * @default
+             */
+            term: string;
+            /**
+             * Translation
+             * @default
+             */
+            translation: string;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Count
+             * @default 0
+             */
+            count: number;
+            /**
+             * Current Translation
+             * @default
+             */
+            current_translation: string;
+            /**
+             * Current Note
+             * @default
+             */
+            current_note: string;
         };
         /** HealthOut */
         HealthOut: {
@@ -2769,6 +2874,11 @@ export interface components {
             description: string;
             /** Installed */
             installed?: boolean | null;
+        };
+        /** RefineOut */
+        RefineOut: {
+            /** Candidates */
+            candidates: components["schemas"]["GlossaryRefineCandidate"][];
         };
         /** RestartOut */
         RestartOut: {
@@ -6165,7 +6275,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Conflict */
+            /** @description A job is already running */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6852,6 +6962,122 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GlossaryDoc"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    glossary_counts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountsOut"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    glossary_recommend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefineOut"];
                 };
             };
             /** @description Bad request */
@@ -8347,7 +8573,7 @@ export interface operations {
             header?: never;
             path: {
                 block_id: string;
-                check: "placeholders" | "length_ratio" | "untranslated" | "glossary" | "artifacts" | "dialogue" | "meaning" | "alignment";
+                finding_id: number;
                 slug: string;
             };
             cookie?: never;
@@ -8407,7 +8633,7 @@ export interface operations {
             header?: never;
             path: {
                 block_id: string;
-                check: "placeholders" | "length_ratio" | "untranslated" | "glossary" | "artifacts" | "dialogue" | "meaning" | "alignment";
+                finding_id: number;
                 slug: string;
             };
             cookie?: never;

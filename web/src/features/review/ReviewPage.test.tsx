@@ -53,10 +53,12 @@ function listBlocks(request: Request) {
   const status = q.get('status')
   const check = q.get('check')
   const revised = q.get('revised')
+  const includeDismissed = q.get('include_dismissed') === 'true'
   const matching = (stored[idx] ?? []).filter(
     (b) =>
       (!status || b.status === status) &&
-      (!check || b.findings.some((f) => !f.dismissed && (check === 'any' || f.check === check))) &&
+      // The server leaves dismissed findings out of the check match unless include_dismissed.
+      (!check || b.findings.some((f) => (includeDismissed || !f.dismissed) && (check === 'any' || f.check === check))) &&
       (!revised || b.revision != null),
   )
   const offset = Number(q.get('offset') ?? 0)
@@ -404,8 +406,8 @@ describe('Review', () => {
       return put({ ...b, findings: b.findings.map((f) => ({ ...f, dismissed: on })) })
     }
     const server = serve({
-      [`PUT ${BASE}/blocks/0000-00001/dismissals/glossary`]: () => dismissed(true),
-      [`DELETE ${BASE}/blocks/0000-00001/dismissals/glossary`]: () => dismissed(false),
+      [`PUT ${BASE}/blocks/0000-00001/dismissals/1`]: () => dismissed(true),
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/1`]: () => dismissed(false),
     })
     const { user } = await openReview()
     const rail = screen.getByRole('navigation', { name: 'Chapters' })
@@ -414,12 +416,12 @@ describe('Review', () => {
     await user.click(paragraph('0000-00001'))
     await user.click(within(paragraph('0000-00001')).getByRole('button', { name: 'Mark as fine' }))
     expect(await within(paragraph('0000-00001')).findByText('Glossary marked as fine')).toBeInTheDocument()
-    expect(server.calls(`PUT ${BASE}/blocks/0000-00001/dismissals/glossary`)).toHaveLength(1)
+    expect(server.calls(`PUT ${BASE}/blocks/0000-00001/dismissals/1`)).toHaveLength(1)
     expect(within(rail).getByRole('button', { name: /One/ })).toHaveTextContent('1 need attention')
 
     const note = await screen.findByText('Marked “Glossary” as fine')
     await user.click(within(note.closest('[data-sonner-toast]')!).getByRole('button', { name: 'Undo' }))
-    await waitFor(() => expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/glossary`)).toHaveLength(1))
+    await waitFor(() => expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/1`)).toHaveLength(1))
     expect(await within(paragraph('0000-00001')).findByRole('button', { name: 'Mark as fine' })).toBeInTheDocument()
     expect(within(rail).getByRole('button', { name: /One/ })).toHaveTextContent('2 need attention')
   })
@@ -428,7 +430,7 @@ describe('Review', () => {
     const dismissal = { by: 'review' as const, reason: 'Here “Fox” is the animal.', engine: 'fake', model: 'm', job_id: 1, created_at: '2026-12-04T10:00:00Z' }
     stored[0][1] = block(1, { findings: [{ ...finding('0000-00001'), dismissed: true, dismissal }] })
     const server = serve({
-      [`DELETE ${BASE}/blocks/0000-00001/dismissals/glossary`]: () => {
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/1`]: () => {
         const b = find('0000-00001')
         return put({ ...b, findings: b.findings.map((f) => ({ ...f, dismissed: false, dismissal: null })) })
       },
@@ -443,9 +445,100 @@ describe('Review', () => {
     expect(within(row).getByText(/^Fake engine · Model M · /)).toBeInTheDocument()
 
     await user.click(within(row).getByRole('button', { name: 'Undo' }))
-    await waitFor(() => expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/glossary`)).toHaveLength(1))
+    await waitFor(() => expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/1`)).toHaveLength(1))
     expect(await within(row).findByRole('button', { name: 'Mark as fine' })).toBeInTheDocument()
     expect(within(row).queryByText('Here “Fox” is the animal.')).not.toBeInTheDocument()
+  })
+
+  it('unmarks every finding marked fine from the listing, without re-fetching blocks', async () => {
+    const userDismissal = { by: 'user' as const, reason: null, engine: null, model: null, job_id: null, created_at: '2026-12-04T10:00:00Z' }
+    const reviewDismissal = { by: 'review' as const, reason: 'ok', engine: 'fake', model: 'm', job_id: 1, created_at: '2026-12-04T10:00:00Z' }
+    stored[0][1] = block(1, {
+      findings: [
+        { ...finding('0000-00001'), id: 11, dismissed: true, dismissal: userDismissal },
+        { ...finding('0000-00001'), id: 12, check: 'artifacts' as const, message: 'leaked JSON', dismissed: true, dismissal: userDismissal },
+      ],
+    })
+    stored[0][0] = block(0, { findings: [{ ...finding('0000-00000'), id: 13, dismissed: true, dismissal: reviewDismissal }] })
+    const unmark = (id: number) => () => {
+      const b = find('0000-00001')
+      return put({ ...b, findings: b.findings.map((f) => (f.id === id ? { ...f, dismissed: false, dismissal: null } : f)) })
+    }
+    const server = serve({
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/11`]: unmark(11),
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/12`]: unmark(12),
+    })
+    const { user } = await openReview()
+
+    await user.click(screen.getByRole('radio', { name: /Fine/ }))
+    await user.click(screen.getByRole('button', { name: 'Unmark all as fine' }))
+
+    expect(await screen.findByText('Re-opened 2 findings.')).toBeInTheDocument()
+    expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/11`)).toHaveLength(1)
+    expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/12`)).toHaveLength(1)
+    // The review's dismissal is not this button's business, and the listing pages already
+    // carried the findings: no per-block re-fetch.
+    expect(server.calls(`DELETE ${BASE}/blocks/0000-00000/dismissals/13`)).toHaveLength(0)
+    expect(server.calls(`GET ${BASE}/blocks/0000-00001`)).toHaveLength(0)
+  })
+
+  it('undoes all confirmations, counting findings, not blocks', async () => {
+    const reviewDismissal = { by: 'review' as const, reason: 'ok', engine: 'fake', model: 'm', job_id: 1, created_at: '2026-12-04T10:00:00Z' }
+    const userDismissal = { by: 'user' as const, reason: null, engine: null, model: null, job_id: null, created_at: '2026-12-04T10:00:00Z' }
+    stored[0][1] = block(1, {
+      findings: [
+        { ...finding('0000-00001'), id: 11, dismissed: true, dismissal: reviewDismissal },
+        { ...finding('0000-00001'), id: 12, check: 'artifacts' as const, message: 'leaked JSON', dismissed: true, dismissal: reviewDismissal },
+      ],
+    })
+    stored[1][0] = block(0, { findings: [{ ...finding('0001-00000'), id: 13, dismissed: true, dismissal: reviewDismissal }] }, 1)
+    stored[1][1] = block(1, { findings: [{ ...finding('0001-00001'), id: 14, dismissed: true, dismissal: userDismissal }] }, 1)
+    const reopen = (blockId: string, id: number) => () => {
+      const b = find(blockId)
+      return put({ ...b, findings: b.findings.map((f) => (f.id === id ? { ...f, dismissed: false, dismissal: null } : f)) })
+    }
+    const server = serve({
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/11`]: reopen('0000-00001', 11),
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/12`]: reopen('0000-00001', 12),
+      [`DELETE ${BASE}/blocks/0001-00000/dismissals/13`]: reopen('0001-00000', 13),
+    })
+    const { user } = await openReview()
+
+    await user.click(screen.getByRole('radio', { name: /Confirmed by review/ }))
+    await user.click(screen.getByRole('button', { name: 'Undo all confirmations' }))
+
+    expect(await screen.findByText('Re-opened 3 findings.')).toBeInTheDocument()
+    expect(server.calls(`DELETE ${BASE}/blocks/0001-00001/dismissals/14`)).toHaveLength(0)
+  })
+
+  it('undoes a fine from the toast even after a QA rerun gave the finding a new id', async () => {
+    const userDismissal = { by: 'user' as const, reason: null, engine: null, model: null, job_id: null, created_at: '2026-12-04T10:00:00Z' }
+    stored[0][1] = block(1, { findings: [{ ...finding('0000-00001'), id: 11 }] })
+    const server = serve({
+      [`PUT ${BASE}/blocks/0000-00001/dismissals/11`]: () => {
+        const b = find('0000-00001')
+        return put({ ...b, findings: b.findings.map((f) => ({ ...f, dismissed: true, dismissal: userDismissal })) })
+      },
+      [`GET ${BASE}/blocks/0000-00001`]: () => find('0000-00001'),
+      // The real DELETE answers 200 with the block, a no-op when the id is gone: the stale
+      // toast's undo of id 11 changes nothing; the recreated finding (99) is still dismissed.
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/11`]: () => find('0000-00001'),
+      [`DELETE ${BASE}/blocks/0000-00001/dismissals/99`]: () => {
+        const b = find('0000-00001')
+        return put({ ...b, findings: b.findings.map((f) => ({ ...f, id: 99, dismissed: false, dismissal: null })) })
+      },
+    })
+    const { user } = await openReview()
+    await user.click(paragraph('0000-00001'))
+    await user.click(within(paragraph('0000-00001')).getByRole('button', { name: 'Mark as fine' }))
+    await waitFor(() => expect(server.calls(`PUT ${BASE}/blocks/0000-00001/dismissals/11`)).toHaveLength(1))
+    const note = await screen.findByText(/Marked .Glossary. as fine/)
+
+    // The rerun happens while the toast is up: the block's finding now has id 99.
+    stored[0][1] = block(1, { findings: [{ ...finding('0000-00001'), id: 99, dismissed: true, dismissal: userDismissal }] })
+    await user.click(within(note.closest('[data-sonner-toast]')!).getByRole('button', { name: 'Undo' }))
+
+    await waitFor(() => expect(server.calls(`DELETE ${BASE}/blocks/0000-00001/dismissals/99`)).toHaveLength(1))
   })
 
   it('retranslates with a note and another model, and asks before replacing an edit', async () => {
@@ -530,11 +623,31 @@ describe('Review', () => {
   it('verifies every corrected paragraph in one batch', async () => {
     put({
       ...find('0000-00001'),
-      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+      revision: {
+        old_text: 'x',
+        new_text: 'y',
+        job_id: 1,
+        engine: 'fake',
+        model: 'm',
+        created_at: '2026-12-04T10:00:00Z',
+        category: null,
+        severity: null,
+        reason: null,
+      },
     })
     put({
       ...find('0000-00002'),
-      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+      revision: {
+        old_text: 'x',
+        new_text: 'y',
+        job_id: 1,
+        engine: 'fake',
+        model: 'm',
+        created_at: '2026-12-04T10:00:00Z',
+        category: null,
+        severity: null,
+        reason: null,
+      },
     })
     const server = serve({
       [`POST ${BASE}/blocks/verify`]: () => ({
@@ -571,11 +684,31 @@ describe('Review', () => {
   it('shows verify progress while the engine checks each corrected paragraph', async () => {
     put({
       ...find('0000-00001'),
-      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+      revision: {
+        old_text: 'x',
+        new_text: 'y',
+        job_id: 1,
+        engine: 'fake',
+        model: 'm',
+        created_at: '2026-12-04T10:00:00Z',
+        category: null,
+        severity: null,
+        reason: null,
+      },
     })
     put({
       ...find('0000-00002'),
-      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+      revision: {
+        old_text: 'x',
+        new_text: 'y',
+        job_id: 1,
+        engine: 'fake',
+        model: 'm',
+        created_at: '2026-12-04T10:00:00Z',
+        category: null,
+        severity: null,
+        reason: null,
+      },
     })
     let resolveVerify = () => {}
     const server = serve({
@@ -637,7 +770,17 @@ describe('Review', () => {
   it('reports a partial verify failure and refreshes the book', async () => {
     stored[0][1] = put({
       ...find('0000-00001'),
-      revision: { old_text: 'x', new_text: 'y', job_id: 1, engine: 'fake', model: 'm', created_at: '2026-12-04T10:00:00Z', category: null, severity: null, reason: null },
+      revision: {
+        old_text: 'x',
+        new_text: 'y',
+        job_id: 1,
+        engine: 'fake',
+        model: 'm',
+        created_at: '2026-12-04T10:00:00Z',
+        category: null,
+        severity: null,
+        reason: null,
+      },
     })
     const server = serve({
       [`POST ${BASE}/blocks/verify`]: () => ({

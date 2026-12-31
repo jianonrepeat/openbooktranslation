@@ -25,17 +25,26 @@ const blocks = [
   block(4, { revision }),
   block(5, { findings: [finding('0000-00005', { dismissed: true })] }),
   block(6, { findings: [finding('0000-00006', { dismissed: true, dismissal: { by: 'review', reason: 'false alarm', created_at: '2026-12-04T10:00:00Z' } })] }),
+  block(7, {
+    findings: [
+      finding('0000-00007', {
+        dismissed: true,
+        dismissal: { by: 'user', reason: null, engine: null, model: null, job_id: null, created_at: '2026-12-04T10:00:00Z' },
+      }),
+    ],
+  }),
 ]
 const ids = (filter: ReviewFilter) => blocks.filter((b) => matchesFilter(b, filter)).map((b) => b.seq)
 
 describe('the review filter', () => {
   it('matches each filter', () => {
-    expect(ids('all')).toEqual([0, 1, 2, 3, 4, 5, 6])
+    expect(ids('all')).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
     expect(ids('attention')).toEqual([1, 2])
     expect(ids('corrected')).toEqual([4])
     expect(ids('edited')).toEqual([3])
     expect(ids('failed')).toEqual([2])
     expect(ids('confirmed')).toEqual([6])
+    expect(ids('fine')).toEqual([7])
   })
 
   it('does not count a finding marked as fine', () => {
@@ -50,6 +59,7 @@ describe('the review filter', () => {
     expect(filterQueries('edited')).toEqual([{ status: 'edited' }])
     expect(filterQueries('failed')).toEqual([{ status: 'failed' }])
     expect(filterQueries('confirmed')).toEqual([{ confirmed: true }])
+    expect(filterQueries('fine')).toEqual([{ include_dismissed: true }])
   })
 
   it('merges listings once each, in reading order', () => {

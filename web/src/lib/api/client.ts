@@ -162,6 +162,8 @@ export const api = {
   glossary: (slug: string, o?: CallOptions) => call(() => client.GET('/api/projects/{slug}/glossary', at(slug)), o),
   saveGlossary: (slug: string, entries: GlossaryEntry[], o?: CallOptions) =>
     call(() => client.PUT('/api/projects/{slug}/glossary', { ...at(slug), body: { entries } }), o),
+  glossaryCounts: (slug: string, o?: CallOptions) => call(() => client.GET('/api/projects/{slug}/glossary/counts', at(slug)), o),
+  recommendGlossary: (slug: string, o?: CallOptions) => call(() => client.POST('/api/projects/{slug}/glossary/recommend', at(slug)), o),
 
   startJob: (slug: string, scope: number[] | null = null, o?: CallOptions) =>
     call(() => client.POST('/api/projects/{slug}/jobs', { ...at(slug), body: { scope } }), o),

@@ -12,7 +12,15 @@ export default defineMessages({
       findings === 0
         ? `Checked ${checked} paragraphs. Nothing to fix.`
         : `Checked ${checked} paragraphs: ${findings} ${findings === 1 ? 'finding' : 'findings'} in ${flagged}.`,
-    filters: { all: 'All', attention: 'Needs attention', corrected: 'Corrected', edited: 'Edited', failed: 'Failed', confirmed: 'Confirmed by review' },
+    filters: {
+      all: 'All',
+      attention: 'Needs attention',
+      corrected: 'Corrected',
+      edited: 'Edited',
+      failed: 'Failed',
+      confirmed: 'Confirmed by review',
+      fine: 'Fine',
+    },
     show: 'Show',
     search: 'Search',
     searchLabel: 'Search the text',
@@ -49,6 +57,8 @@ export default defineMessages({
     confirmDone: (done: number) => `Re-opened ${done} ${done === 1 ? 'finding' : 'findings'}.`,
     confirmPartial: (done: number, failed: number) => `Re-opened ${done} ${done === 1 ? 'finding' : 'findings'}; ${failed} could not be re-opened.`,
     confirmNothing: 'No confirmed findings to re-open.',
+    undoFineAll: 'Unmark all as fine',
+    undoFineAllHint: 'Re-open every finding you marked as fine',
 
     // Polish
     polishAll: 'Re-polish book',
@@ -58,6 +68,8 @@ export default defineMessages({
     polishPartial: (done: number, failed: number) => `Polished ${done} ${done === 1 ? 'paragraph' : 'paragraphs'}; ${failed} could not be polished.`,
     polishNothing: 'No translated paragraphs to polish.',
     polishFailed: 'Polish failed.',
+    polishCancelled: 'Polish stopped. The paragraphs already polished are kept.',
+
     polishRevert: 'Revert polish',
 
     // The list
@@ -95,6 +107,8 @@ export default defineMessages({
       correctedBody: 'The review pass did not change any paragraph.',
       all: 'Nothing to show',
       allBody: 'This book has no paragraphs to review.',
+      fine: 'Nothing marked fine',
+      fineBody: 'Mark findings as fine from the Needs attention tab to see them here.',
     },
 
     // The chapter rail
@@ -165,6 +179,7 @@ export default defineMessages({
       edited: 'Editados',
       failed: 'Com falha',
       confirmed: 'Confirmados pela revisão',
+      fine: 'Marcados por você',
     },
     show: 'Mostrar',
     search: 'Buscar',
@@ -206,6 +221,8 @@ export default defineMessages({
     confirmPartial: (done: number, failed: number) =>
       `${done} ${done === 1 ? 'descoberta reaberta' : 'descobertas reabertas'}; ${failed} ${failed === 1 ? 'não pôde ser reaberta' : 'não puderam ser reabertas'}.`,
     confirmNothing: 'Nenhuma descoberta confirmada para reabrir.',
+    undoFineAll: 'Desmarcar tudo como correto',
+    undoFineAllHint: 'Reabrir cada descoberta que você marcou como correta',
 
     polishAll: 'Revisar o livro novamente',
     polishingAll: 'Revisando…',
@@ -215,6 +232,8 @@ export default defineMessages({
       `${done} ${done === 1 ? 'parágrafo revisado' : 'parágrafos revisados'}; ${failed} ${failed === 1 ? 'não pôde ser revisado' : 'não puderam ser revisados'}.`,
     polishNothing: 'Nenhum parágrafo traduzido para revisar.',
     polishFailed: 'A revisão falhou.',
+    polishCancelled: 'A revisão foi interrompida. Os parágrafos já revisados foram mantidos.',
+
     polishRevert: 'Desfazer revisão',
 
     chapter: (n) => `Capítulo ${n}`,
@@ -251,6 +270,8 @@ export default defineMessages({
       correctedBody: 'A revisão automática não mudou nenhum parágrafo.',
       all: 'Nada para mostrar',
       allBody: 'Este livro não tem parágrafos para revisar.',
+      fine: 'Nada marcado como correto',
+      fineBody: 'Marque problemas como corretos na aba Requer atenção para vê-los aqui.',
     },
 
     rail: {
@@ -317,6 +338,7 @@ export default defineMessages({
       edited: 'Editados',
       failed: 'Fallidos',
       confirmed: 'Confirmados por la revisión',
+      fine: 'Marcados por ti',
     },
     show: 'Mostrar',
     search: 'Buscar',
@@ -358,6 +380,8 @@ export default defineMessages({
     confirmPartial: (done: number, failed: number) =>
       `${done} ${done === 1 ? 'hallazgo re-abierto' : 'hallazgos re-abiertos'}; ${failed} ${failed === 1 ? 'no pudo ser re-abierto' : 'no pudieron ser re-abiertos'}.`,
     confirmNothing: 'No hay hallazgos confirmados para re-abrir.',
+    undoFineAll: 'Desmarcar todo como correcto',
+    undoFineAllHint: 'Re-abrir cada hallazgo que marcaste como correcto',
 
     polishAll: 'Revisar el libro de nuevo',
     polishingAll: 'Revisando…',
@@ -367,6 +391,8 @@ export default defineMessages({
       `${done} ${done === 1 ? 'párrafo revisado' : 'párrafos revisados'}; ${failed} ${failed === 1 ? 'no pudo ser revisado' : 'no pudieron ser revisados'}.`,
     polishNothing: 'No hay párrafos traducidos para revisar.',
     polishFailed: 'Falló el repasado.',
+    polishCancelled: 'El repasado se detuvo. Los párrafos ya repasados se conservan.',
+
     polishRevert: 'Deshacer repasado',
 
     chapter: (n) => `Capítulo ${n}`,
@@ -403,6 +429,8 @@ export default defineMessages({
       correctedBody: 'La revisión automática no cambió ningún párrafo.',
       all: 'Nada que mostrar',
       allBody: 'Este libro no tiene párrafos que revisar.',
+      fine: 'Nada marcado',
+      fineBody: 'Marca problemas como correctos desde la pestaña Requer atención para verlos aquí.',
     },
 
     rail: {

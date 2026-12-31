@@ -4,18 +4,20 @@
  * term (case-insensitive). Entries the analysis proposed are marked, so they are easy to review.
  * With `filterable`, a filter shows only the rows whose term, translation or note contain the
  * text (rows with an error always show); the rows keep their numbers.
+ * With `counts`, each row shows how many times its term occurs in the book.
  */
-import { Download, Plus, Search, Sparkles, Upload, X } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { Download, Loader2, Plus, Search, SortAsc, Sparkles, TriangleAlert, Upload, X } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { getT, useT } from '@/i18n'
 import { CsvError, csvToGlossary, glossaryToCsv } from '@/lib/csv'
 import { cn } from '@/lib/utils'
+import { glossaryDrifts } from './glossaryDrift'
 import { cellId, mergeImported, newRow, type GlossaryRow } from './glossaryRows'
 
 /** The columns (labels: `t.book.glossary.columns`). */
-const COLUMNS = [{ id: 'term' }, { id: 'translation' }, { id: 'note' }] as const
+const COLUMNS = [{ id: 'term' }, { id: 'translation' }, { id: 'note' }, { id: 'count' }] as const
 
 interface Props {
   rows: GlossaryRow[]
@@ -26,21 +28,37 @@ interface Props {
   disabled?: boolean
   /** Show a filter over the rows. */
   filterable?: boolean
+  /** Occurrences of each term in the book, keyed by term. */
+  counts?: Record<string, number>
+  /** Called when the user asks to recommend similar entries for the whole glossary. */
+  onRecommend?: () => void
+  /** Called when the user asks to reorganize rows by occurrence count. */
+  onReorganize?: () => void
+  /** A recommendation or reorganize request is in flight. */
+  busy?: boolean
 }
 
-export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled, filterable }: Props) {
+export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled, filterable, counts, onRecommend, onReorganize, busy }: Props) {
   const t = useT().book.glossary
   const fileInput = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
   const needle = filterable ? query.trim().toLocaleLowerCase() : ''
+  // Compounds whose translation ignores a root term's rendering ("Crawler Killer" vs "Crawler").
+  const drifts = useMemo(() => glossaryDrifts(rows.map((r) => r.entry)), [rows])
+  const driftByIndex = useMemo(() => new Map(drifts.map((d) => [d.index, d])), [drifts])
 
   const hasError = (index: number) => COLUMNS.some((c) => errors[`glossary.${index}.${c.id}`])
   const shown = (row: GlossaryRow, index: number) =>
-    !needle || hasError(index) || COLUMNS.some((c) => (row.entry[c.id] ?? '').toLocaleLowerCase().includes(needle))
+    !needle ||
+    hasError(index) ||
+    COLUMNS.some((c) => {
+      if (c.id === 'count') return false
+      return (row.entry[c.id] ?? '').toLocaleLowerCase().includes(needle)
+    })
   const visible = rows.filter(shown).length
 
-  const update = (index: number, column: (typeof COLUMNS)[number]['id'], value: string) =>
+  const update = (index: number, column: Extract<(typeof COLUMNS)[number]['id'], 'term' | 'translation' | 'note'>, value: string) =>
     onChange(rows.map((r, i) => (i === index ? { ...r, entry: { ...r.entry, [column]: value } } : r)))
 
   const add = () => {
@@ -79,6 +97,24 @@ export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled
         <Button variant="outline" size="xs" onClick={add} disabled={disabled}>
           <Plus /> {t.addTerm}
         </Button>
+        {onRecommend && (
+          <Button type="button" variant="ghost" size="xs" onClick={() => onRecommend()} disabled={disabled || rows.length === 0 || busy}>
+            {busy ? (
+              <>
+                <Loader2 className="size-3.5 animate-spin" /> {t.recommendSimilar}
+              </>
+            ) : (
+              <>
+                <Sparkles /> {t.recommendSimilar}
+              </>
+            )}
+          </Button>
+        )}
+        {onReorganize && (
+          <Button type="button" variant="ghost" size="xs" onClick={onReorganize} disabled={disabled || rows.length === 0 || busy}>
+            <SortAsc /> {t.reorganize}
+          </Button>
+        )}
         <Button variant="ghost" size="xs" onClick={() => fileInput.current?.click()} disabled={disabled}>
           <Upload /> {t.importCsv}
         </Button>
@@ -117,7 +153,7 @@ export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled
         <p className="text-[0.82rem] leading-relaxed text-muted-foreground">{t.noMatch(query.trim())}</p>
       ) : (
         <div ref={list} role="table" aria-label={t.table} className="divide-y divide-border rounded-lg border border-border">
-          <div role="row" className="grid grid-cols-[1fr_1fr_0.8fr_1.75rem] text-[0.75rem] text-faint">
+          <div role="row" className="grid grid-cols-[1fr_1fr_0.8fr_6rem_1.75rem] text-[0.75rem] text-faint">
             {COLUMNS.map((c) => (
               <span key={c.id} role="columnheader" className="px-2.5 py-1">
                 {t.columns[c.id]}
@@ -131,13 +167,22 @@ export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled
             if (!shown(row, index)) return null
             const fromAnalysis = row.entry.source === 'analyze'
             const rowErrors = COLUMNS.flatMap((c) => {
+              if (c.id === 'count') return []
               const message = errors[`glossary.${index}.${c.id}`]
               return message ? [{ column: c.id, message }] : []
             })
+            const count = counts?.[row.entry.term] ?? 0
             return (
               <div key={row.key} role="row" className={cn('group', fromAnalysis && 'bg-tint/40')} data-source={row.entry.source}>
-                <div className="grid grid-cols-[1fr_1fr_0.8fr_1.75rem] items-center">
+                <div className="grid grid-cols-[1fr_1fr_0.8fr_6rem_1.75rem] items-center">
                   {COLUMNS.map((c, ci) => {
+                    if (c.id === 'count') {
+                      return (
+                        <span key={c.id} role="cell" className="min-w-0 border-l border-border px-2.5 text-center text-[0.75rem] text-faint">
+                          {count}
+                        </span>
+                      )
+                    }
                     const error = errors[`glossary.${index}.${c.id}`]
                     return (
                       <span key={c.id} role="cell" className={cn('min-w-0', ci > 0 && 'border-l border-border')}>
@@ -173,6 +218,11 @@ export function GlossaryEditor({ rows, onChange, errors = {}, filename, disabled
                   <p className="flex items-center gap-1 px-2.5 pb-1 text-[0.72rem] text-primary">
                     <Sparkles className="size-3" /> {t.fromAnalysis}
                     {row.entry.kind ? ` · ${row.entry.kind}` : ''}
+                  </p>
+                )}
+                {driftByIndex.get(index) && (
+                  <p className="flex items-center gap-1 px-2.5 pb-1 text-[0.72rem] text-warn">
+                    <TriangleAlert className="size-3" /> {t.drift(driftByIndex.get(index)!.roots.join(', '))}
                   </p>
                 )}
                 {rowErrors.map((e) => (

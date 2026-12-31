@@ -25,6 +25,7 @@ function api(overrides: Record<string, unknown> = {}, book: ProjectOut = project
     [`GET ${BASE}`]: book,
     [`GET ${BASE}/pipeline`]: withNotes(''),
     [`GET ${BASE}/glossary`]: { entries: [] },
+    [`GET ${BASE}/glossary/counts`]: { counts: {} },
     'GET /api/engines': [],
     ...overrides,
   })

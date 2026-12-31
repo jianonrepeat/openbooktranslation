@@ -8,7 +8,7 @@
 import type { BlockOut, CheckFilter, DocumentOut, FindingOut, Severity, TranslationStatus } from '@/lib/api/types'
 import { stripPlaceholders } from './placeholders'
 
-export type ReviewFilter = 'all' | 'attention' | 'corrected' | 'edited' | 'failed' | 'confirmed'
+export type ReviewFilter = 'all' | 'attention' | 'corrected' | 'edited' | 'failed' | 'confirmed' | 'fine'
 
 /** Findings nobody marked as fine. */
 export function openFindings(block: BlockOut): FindingOut[] {
@@ -49,6 +49,8 @@ export function matchesFilter(block: BlockOut, filter: ReviewFilter): boolean {
       return block.status === 'failed'
     case 'confirmed':
       return reviewConfirmed(block)
+    case 'fine':
+      return block.findings.some((f) => f.dismissed && f.dismissal?.by === 'user')
   }
 }
 
@@ -58,6 +60,7 @@ export interface BlockQuery {
   check?: CheckFilter
   revised?: boolean
   confirmed?: boolean
+  include_dismissed?: boolean
   verification?: 'ok' | 'flagged'
 }
 
@@ -75,6 +78,8 @@ export function filterQueries(filter: ReviewFilter): BlockQuery[] {
       return [{ status: 'failed' }]
     case 'confirmed':
       return [{ confirmed: true }]
+    case 'fine':
+      return [{ include_dismissed: true }]
   }
 }
 
@@ -141,6 +146,8 @@ export function chapterMayMatch(doc: Pick<DocumentOut, 'idx' | 'blocks' | 'progr
     case 'failed':
       return doc.progress.failed > 0
     case 'confirmed':
+      return true
+    case 'fine':
       return true
   }
 }

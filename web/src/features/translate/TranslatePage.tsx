@@ -7,7 +7,7 @@
  */
 import { RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { CoverArt } from '@/components/CoverArt'
 import { AnimatedNumber, Bar } from '@/components/Motion'
@@ -105,6 +105,70 @@ function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Pro
   /** Reconnect to the polish event stream after a page switch so an in-flight or paused
       polish job doesn't go silent. Only when translation is done and a job is running/paused. */
   const reconnectSource = useRef<EventSource | null>(null)
+
+  /** Follow a polish job's event stream: progress, pause/resume, and how it ended.
+      The stream closes on every terminal event (completed, failed, cancelled). */
+  const watchPolish = useCallback(() => {
+    const Source = globalThis.EventSource
+    const source = new Source(polishEventsUrl(book.slug))
+    reconnectSource.current = source
+    const stop = () => {
+      source.close()
+      reconnectSource.current = null
+      setPolishJob(null)
+      setPolishPaused(false)
+      setPolishProgress(null)
+    }
+    source.addEventListener('review.progress', (event) => {
+      try {
+        const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+          data: { done: number; total: number }
+        }
+        setPolishProgress(envelope.data)
+      } catch {
+        // Ignore malformed progress events.
+      }
+    })
+    source.addEventListener('job.paused', () => setPolishPaused(true))
+    source.addEventListener('job.resumed', () => setPolishPaused(false))
+    source.addEventListener('job.completed', (event) => {
+      try {
+        const envelope = JSON.parse((event as MessageEvent<string>).data) as {
+          data: { revised: string[]; discarded: string[] }
+        }
+        stop()
+        const done = envelope.data.revised.length
+        const failed = envelope.data.discarded.length
+        if (done === 0 && failed === 0) {
+          toast(getT().review.polishNothing)
+        } else if (failed > 0) {
+          toast.error(getT().review.polishPartial(done, failed))
+        } else {
+          toast.success(getT().review.polishDone(done))
+          setPolishDone(true)
+        }
+        void reload()
+      } catch {
+        void reload()
+      }
+    })
+    source.addEventListener('job.failed', (event) => {
+      try {
+        const envelope = JSON.parse((event as MessageEvent<string>).data) as { data: { error?: string } }
+        toast.error(envelope.data.error ?? getT().review.polishFailed)
+      } catch {
+        toast.error(getT().review.polishFailed)
+      }
+      stop()
+      void reload()
+    })
+    source.addEventListener('job.cancelled', () => {
+      toast(getT().review.polishCancelled)
+      stop()
+      void reload()
+    })
+  }, [book.slug, reload])
+
   useEffect(() => {
     if (!polishJob) return // only ever restore a polish job we already know about
     if (book.progress.total === 0 || book.progress.done < book.progress.total) return
@@ -119,66 +183,13 @@ function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Pro
       } catch {
         // Swallow: the stream will still surface progress if it connects.
       }
-      const Source = globalThis.EventSource
-      const source = new Source(polishEventsUrl(book.slug))
-      reconnectSource.current = source
-      source.addEventListener('review.progress', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
-            data: { done: number; total: number }
-          }
-          setPolishProgress(envelope.data)
-        } catch {
-          // Ignore malformed progress events.
-        }
-      })
-      source.addEventListener('job.paused', () => setPolishPaused(true))
-      source.addEventListener('job.resumed', () => setPolishPaused(false))
-      source.addEventListener('job.completed', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
-            data: { revised: string[]; discarded: string[] }
-          }
-          source.close()
-          reconnectSource.current = null
-          setPolishJob(null)
-          setPolishPaused(false)
-          setPolishProgress(null)
-          const done = envelope.data.revised.length
-          const failed = envelope.data.discarded.length
-          if (done === 0 && failed === 0) {
-            toast(getT().review.polishNothing)
-          } else if (failed > 0) {
-            toast.error(getT().review.polishPartial(done, failed))
-          } else {
-            toast.success(getT().review.polishDone(done))
-            setPolishDone(true)
-          }
-          void reload()
-        } catch {
-          void reload()
-        }
-      })
-      source.addEventListener('job.failed', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as { data: { error?: string } }
-          toast.error(envelope.data.error ?? getT().review.polishFailed)
-        } catch {
-          toast.error(getT().review.polishFailed)
-        }
-        source.close()
-        reconnectSource.current = null
-        setPolishJob(null)
-        setPolishPaused(false)
-        setPolishProgress(null)
-        void reload()
-      })
+      watchPolish()
     })()
     return () => {
       reconnectSource.current?.close()
       reconnectSource.current = null
     }
-  }, [book, reload, polishJob])
+  }, [book, reload, polishJob, watchPolish])
 
   const polishPause = async () => {
     if (!polishJob) return
@@ -217,60 +228,7 @@ function TranslateScreen({ book, reload }: { book: ProjectOut; reload: () => Pro
     try {
       const job = await reviewApi.polishAll(book.slug)
       setPolishJob(job)
-      const Source = globalThis.EventSource
-      reconnectSource.current = new Source(polishEventsUrl(book.slug))
-      const source = reconnectSource.current
-      source.addEventListener('review.progress', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
-            data: { done: number; total: number }
-          }
-          setPolishProgress(envelope.data)
-        } catch {
-          // Ignore malformed progress events.
-        }
-      })
-      source.addEventListener('job.paused', () => setPolishPaused(true))
-      source.addEventListener('job.resumed', () => setPolishPaused(false))
-      source.addEventListener('job.completed', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as {
-            data: { revised: string[]; discarded: string[] }
-          }
-          source.close()
-          reconnectSource.current = null
-          setPolishJob(null)
-          setPolishPaused(false)
-          setPolishProgress(null)
-          const done = envelope.data.revised.length
-          const failed = envelope.data.discarded.length
-          if (done === 0 && failed === 0) {
-            toast(getT().review.polishNothing)
-          } else if (failed > 0) {
-            toast.error(getT().review.polishPartial(done, failed))
-          } else {
-            toast.success(getT().review.polishDone(done))
-            setPolishDone(true)
-          }
-          void reload()
-        } catch {
-          void reload()
-        }
-      })
-      source.addEventListener('job.failed', (event) => {
-        try {
-          const envelope = JSON.parse((event as MessageEvent<string>).data) as { data: { error?: string } }
-          toast.error(envelope.data.error ?? getT().review.polishFailed)
-        } catch {
-          toast.error(getT().review.polishFailed)
-        }
-        source.close()
-        reconnectSource.current = null
-        setPolishJob(null)
-        setPolishPaused(false)
-        setPolishProgress(null)
-        void reload()
-      })
+      watchPolish()
     } catch {
       // The client showed the server's message.
       void reload()

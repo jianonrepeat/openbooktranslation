@@ -23,6 +23,7 @@ function api(overrides: Record<string, unknown> = {}) {
     [`GET ${BASE}`]: project({ analyzed_at: '2026-12-05T14:32:00Z' }),
     [`GET ${BASE}/pipeline`]: STORED,
     [`GET ${BASE}/glossary`]: { entries: GLOSSARY },
+    [`GET ${BASE}/glossary/counts`]: { counts: { Fox: 2, grapes: 1 } },
     'GET /api/engines': [],
     ...overrides,
   })
@@ -272,6 +273,109 @@ describe('Glossary and style sheet', () => {
     expect(within(sheet).getByLabelText('Term 1')).toHaveValue('Fox')
     expect(within(sheet).getByLabelText('Term 3')).toHaveValue('')
     expect(within(sheet).getByText('3 terms')).toBeInTheDocument()
+  })
+
+  it('reorganizing back keeps the edits made while sorted', async () => {
+    api({ [`GET ${BASE}/glossary/counts`]: { counts: { Fox: 1, grapes: 5 } } })
+    const { sheet } = await openSheet()
+    const term = (n: number) => within(sheet).getByLabelText(`Term ${n}`) as HTMLInputElement
+
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Reorganize by count' }))
+    expect(term(1).value).toBe('grapes') // most occurrences first
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Add term' }))
+    fireEvent.change(term(3), { target: { value: 'Newterm' } })
+
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Reorganize by count' }))
+    expect(term(1).value).toBe('Fox') // original order again...
+    expect(term(2).value).toBe('grapes')
+    expect(term(3).value).toBe('Newterm') // ...without losing the added row
+  })
+
+  it('applies refine picks and shows the added term count', async () => {
+    const candidate = (over: Record<string, unknown>) => ({
+      kind: 'add',
+      source_term: '',
+      term: '',
+      translation: '',
+      note: '',
+      reason: '',
+      count: 0,
+      current_translation: '',
+      current_note: '',
+      ...over,
+    })
+    api({
+      [`POST ${BASE}/glossary/recommend`]: {
+        candidates: [
+          candidate({ kind: 'add', source_term: 'Fox', term: 'Foxes', translation: 'Raposas', note: 'plural', reason: 'plural', count: 3 }),
+          candidate({
+            kind: 'refine',
+            source_term: 'Fox',
+            term: 'Fox',
+            note: 'the animal',
+            reason: 'clarify',
+            count: 2,
+            current_translation: 'Raposa',
+            current_note: '',
+          }),
+          candidate({ kind: 'remove', source_term: 'grapes', term: 'grapes', reason: 'dup', count: 1, current_translation: 'uvas', current_note: 'fruit' }),
+        ],
+      },
+    })
+    const { sheet } = await openSheet()
+    const term = (n: number) => within(sheet).getByLabelText(`Term ${n}`) as HTMLInputElement
+    const note = (n: number) => within(sheet).getByLabelText(`Note ${n}`) as HTMLInputElement
+
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Refine glossary' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Refine glossary' })
+    const boxes = within(dialog).getAllByRole('checkbox')
+    expect(boxes).toHaveLength(3)
+
+    // Unselect the removal: one click must toggle it (the updater is pure).
+    fireEvent.click(boxes[2])
+    expect(boxes[2]).not.toBeChecked()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Apply selected' }))
+    expect(await screen.findByText(/Glossary refined: 1 added, 1 refined\. Save to keep\./)).toBeInTheDocument()
+
+    expect(term(3).value).toBe('Foxes')
+    expect(note(1).value).toBe('the animal')
+    expect(term(2).value).toBe('grapes') // not removed: it was unselected
+    // The added term shows the count the engine computed, not a fresh zero.
+    const countCell = term(3).closest('[role="row"]')?.querySelectorAll('[role="cell"]')[3]
+    expect(countCell).toHaveTextContent('3')
+  })
+
+  it('a removal wins over a refinement of the same term', async () => {
+    const candidate = (over: Record<string, unknown>) => ({
+      kind: 'add',
+      source_term: '',
+      term: '',
+      translation: '',
+      note: '',
+      reason: '',
+      count: 0,
+      current_translation: '',
+      current_note: '',
+      ...over,
+    })
+    api({
+      [`POST ${BASE}/glossary/recommend`]: {
+        candidates: [
+          candidate({ kind: 'refine', source_term: 'Fox', term: 'Fox', note: 'new note', reason: 'r', count: 2, current_translation: 'Raposa' }),
+          candidate({ kind: 'remove', source_term: 'Fox', term: 'Fox', reason: 'r', count: 2, current_translation: 'Raposa' }),
+        ],
+      },
+    })
+    const { sheet } = await openSheet()
+    const term = (n: number) => within(sheet).getByLabelText(`Term ${n}`) as HTMLInputElement
+
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Refine glossary' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Refine glossary' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Apply selected' }))
+
+    expect(await screen.findByText(/Glossary refined: 1 removed\. Save to keep\./)).toBeInTheDocument()
+    expect(term(1).value).toBe('grapes')
   })
 
   it('shows the load error', async () => {
