@@ -420,16 +420,19 @@ async def _run_batches(
     system: str,
     batches: Sequence[Sequence[Block]],
     known: list[str],
+    seen: set[str],
 ) -> list[AnalysisResult | InvalidOutput]:
     """The answer of each batch, in reading order (an invalid one as its exception).
 
-    With a concurrency of 1 the batches run in turn and each call's ``known_terms`` includes
-    the terms of the earlier batches. Otherwise up to ``engine.concurrency`` calls run at a
-    time, each with the glossary's terms only; any other error (a rate limit, a sign-in
-    problem, a cancel) stops the other calls and propagates."""
+    ``known`` holds the glossary as ``"term = rendering"`` strings, sent as ``known_terms``
+    so every batch reuses the established renderings (a compound containing a known term is
+    translated with that rendering, not invented anew). With a concurrency of 1 the batches
+    run in turn and each call's ``known_terms`` includes the proposals of the earlier
+    batches (``seen`` holds their case-folded terms). Otherwise up to
+    ``engine.concurrency`` calls run at a time, each with the glossary only; any other error
+    (a rate limit, a sign-in problem, a cancel) stops the other calls and propagates."""
     results: list[AnalysisResult | InvalidOutput] = []
     if config.engine.concurrency <= 1:
-        seen = {term.casefold() for term in known}
         for batch in batches:
             try:
                 result = await _call(
@@ -442,7 +445,7 @@ async def _run_batches(
             for entry in to_entries(result, config.target_language):
                 if entry.term.casefold() not in seen:
                     seen.add(entry.term.casefold())
-                    known.append(entry.term)
+                    known.append(f"{entry.term} = {entry.translation}")
         return results
 
     limit = asyncio.Semaphore(config.engine.concurrency)
@@ -503,8 +506,9 @@ async def run_analysis(
         tokens,
         len(batches),
     )
-    known = [entry.term for entry in glossary]
-    results = await _run_batches(engine, config, book, system, batches, known)
+    known = [f"{entry.term} = {entry.translation}" for entry in glossary]
+    seen = {entry.term.casefold() for entry in glossary}
+    results = await _run_batches(engine, config, book, system, batches, known, seen)
     proposed: list[GlossaryEntry] = []
     proposed_terms: set[str] = set()
     proposed_count = 0

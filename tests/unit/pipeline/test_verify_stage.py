@@ -237,3 +237,19 @@ async def test_run_reports_progress_per_chunk() -> None:
     result = await stage.run(items, on_progress=lambda done, total: progress.append((done, total)))
     assert progress == [(1, 3), (2, 3), (3, 3)]
     assert result.verified == ["0000-00001", "0000-00002", "0000-00003"]
+
+
+async def test_run_progress_counts_blocks_not_chunks() -> None:
+    """``done`` and ``total`` are both in blocks, even when one chunk carries many."""
+    repo = RepoSpy()
+    engine = FakeEngine(
+        mode="scripted",
+        script=[VerifyResult(verifications=[VerificationAnswer(id="0000-00001", ok=True)])],
+    )
+    config = make_config()  # default chunk_tokens keeps all three blocks in one chunk
+    stage = VerifyStage(repo=cast("Repository", repo), engine=engine, config=config, glossary=[])
+    blocks = [make_block(f"0000-0000{i}", "s", f"t{i}") for i in (1, 2, 3)]
+    items = [(b, "before") for b in blocks]
+    progress: list[tuple[int, int]] = []
+    await stage.run(items, on_progress=lambda done, total: progress.append((done, total)))
+    assert progress == [(3, 3)]

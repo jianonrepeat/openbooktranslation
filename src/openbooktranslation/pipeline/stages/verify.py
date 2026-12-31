@@ -114,11 +114,14 @@ class VerifyStage:
         error: str | None = None
         budget = max(1, self.config.stages.translate.chunk_tokens // 3)
         chunks = list(make_chunks([block for block, _ in items], budget))
-        total = len(chunks)
-        old_texts = iter(old_text for _, old_text in items)
+        total = len(items)
         done = 0
+        start = 0
         for chunk in chunks:
-            chunk_items = list(zip(chunk.blocks, old_texts, strict=False))
+            # ``items`` is exactly the sequence make_chunks received: slice out this chunk's
+            # (block, old_text) pairs, so a pairing slip cannot pass silently.
+            chunk_items = items[start : start + len(chunk.blocks)]
+            start += len(chunk.blocks)
             try:
                 result = await self.engine.complete_json(
                     render_verify_system(

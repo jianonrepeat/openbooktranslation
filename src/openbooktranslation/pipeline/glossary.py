@@ -112,6 +112,25 @@ def bare_rendering(term: str, translation: str, language: str) -> str:
     return bare if len(bare.split()) == 1 else translation
 
 
+def count_term(term: str, texts: Sequence[str]) -> int:
+    """How many times ``term`` occurs (whole word, case-insensitive) across ``texts``."""
+    pattern = term_pattern(term)
+    return sum(len(pattern.findall(text)) for text in texts)
+
+
+def count_occurrences(entries: Sequence[GlossaryEntry], texts: Sequence[str]) -> dict[str, int]:
+    """How many times each entry's ``term`` occurs (whole word, case-insensitive) in ``texts``.
+
+    Keys are the terms as stored; terms that never occur map to ``0``.
+    """
+    return {entry.term: count_term(entry.term, texts) for entry in entries}
+
+
+def term_pattern(term: str) -> re.Pattern[str]:
+    """The whole-word, case-insensitive pattern for ``term``."""
+    return _word_pattern(term)
+
+
 def load_glossary(path: Path) -> list[GlossaryEntry]:
     """Load ``glossary.yaml``. A missing or empty file is an empty glossary."""
     if not path.is_file():

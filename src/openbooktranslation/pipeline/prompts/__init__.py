@@ -31,6 +31,7 @@ ANALYZE_TEMPLATE = "analyze.j2"
 REVIEW_TEMPLATE = "review.j2"
 VERIFY_TEMPLATE = "verify.j2"
 METADATA_TEMPLATE = "metadata.j2"
+REFINE_GLOSSARY_TEMPLATE = "refine_glossary.j2"
 
 
 class PromptTooLargeError(ValueError):
@@ -244,6 +245,12 @@ def render_analyze_system(
             f"the system prompt is larger than {MAX_SYSTEM_PROMPT_BYTES} bytes"
         )
     return text
+
+
+def render_refine_glossary_system() -> str:
+    """The system prompt of the glossary refine call (static: the entries go in the user
+    message as JSON)."""
+    return _environment().get_template(REFINE_GLOSSARY_TEMPLATE).render().strip()
 
 
 def render_metadata_system(

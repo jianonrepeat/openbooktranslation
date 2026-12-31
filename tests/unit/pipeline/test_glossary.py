@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from openbooktranslation.pipeline.glossary import bare_rendering, without_article
+from openbooktranslation.pipeline.glossary import (
+    GlossaryEntry,
+    bare_rendering,
+    count_occurrences,
+    without_article,
+)
 
 
 @pytest.mark.parametrize(
@@ -57,3 +62,39 @@ def test_bare_rendering(term: str, translation: str, language: str, expected: st
 )
 def test_without_article(text: str, language: str, expected: str) -> None:
     assert without_article(text, language) == expected
+
+
+# ---------------------------------------------------------------- count_occurrences
+
+
+def test_count_occurrences_counts_whole_words_case_insensitive() -> None:
+    entries = [
+        GlossaryEntry(term="Fox", translation="Raposa"),
+        GlossaryEntry(term="foxes", translation="Raposas"),
+        GlossaryEntry(term="Beta", translation="Beta"),
+    ]
+    texts = [
+        "The Fox ran. The foxes slept.",
+        "A FOX in the den.",
+        "Beta is here. beta again.",
+    ]
+    assert count_occurrences(entries, texts) == {
+        "Fox": 2,  # "Fox" and "FOX"; "foxes" is a different whole word
+        "foxes": 1,  # "foxes"
+        "Beta": 2,  # "Beta" and "beta"
+    }
+
+
+def test_count_occurrences_term_inside_another_word_is_not_counted() -> None:
+    entries = [GlossaryEntry(term="Bar", translation="Barra")]
+    texts = ["Bar tender.", "The barman left.", "Bar."]
+    assert count_occurrences(entries, texts) == {"Bar": 2}  # "Bar", "Bar"; not "barman"
+
+
+def test_count_occurrences_empty_entries_is_empty() -> None:
+    assert count_occurrences([], ["any text"]) == {}
+
+
+def test_count_occurrences_missing_term_is_zero() -> None:
+    entries = [GlossaryEntry(term="Ghost", translation="Fantasma")]
+    assert count_occurrences(entries, ["No mention here."]) == {"Ghost": 0}
