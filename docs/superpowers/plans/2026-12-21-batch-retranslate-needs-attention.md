@@ -42,7 +42,7 @@
 - Consumes: `make_chunks` from `openbooktranslation.pipeline.chunker`; existing `TranslateStage.run_chunk`, `config.stages.translate.chunk_tokens`, `RetranslateOutcome(job, done, failed, error)`.
 - Produces: `JobManager.retranslate(project, block_ids, *, force=False, timeout=None, notes=None, model=None)` unchanged signature; `_retranslate` now processes `make_chunks(sorted_blocks, chunk_tokens)` and returns aggregated `done`, `failed`, first failure `error`.
 
-- [ ] **Step 1: Write the failing test** in `tests/integration/pipeline/test_jobs_lock_retranslate.py`
+- [x] **Step 1: Write the failing test** in `tests/integration/pipeline/test_jobs_lock_retranslate.py`
 
 ```python
 async def test_retranslate_chunks_a_long_batch_into_several_requests(
@@ -67,12 +67,12 @@ async def test_retranslate_chunks_a_long_batch_into_several_requests(
 
 Import `configure` from `.conftest` in that test module.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `uv run pytest tests/integration/pipeline/test_jobs_lock_retranslate.py::test_retranslate_chunks_a_long_batch_into_several_requests -q --no-cov`
 Expected: FAIL because `retranslate` sends both blocks in one request (`[[BOLD, PLAIN]]`).
 
-- [ ] **Step 3: Implement chunking in `_retranslate` in `src/openbooktranslation/pipeline/jobs.py`**
+- [x] **Step 3: Implement chunking in `_retranslate` in `src/openbooktranslation/pipeline/jobs.py`**
 
 - Import `make_chunks` from `openbooktranslation.pipeline.chunker` (remove unused `Chunk` import if no longer referenced).
 - In `_retranslate`, keep building one `TranslateStage`. Sort the `blocks` list by `(block.document_idx, block.seq)` before chunking, then:
@@ -82,12 +82,12 @@ Expected: FAIL because `retranslate` sends both blocks in one request (`[[BOLD, 
   - After all chunks, mark the job `COMPLETED`, emit `job.completed`, and return `RetranslateOutcome(job=record, done=done, failed=failed, error=error)`.
 - Leave the existing `except Exception` cleanup/fail behavior around the whole loop, and preserve `job.started`/`job.completed` event shape.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `uv run pytest tests/integration/pipeline/test_jobs_lock_retranslate.py -q --no-cov`
 Expected: PASS (all existing retranslate tests plus the new chunking test).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/openbooktranslation/pipeline/jobs.py tests/integration/pipeline/test_jobs_lock_retranslate.py
@@ -112,7 +112,7 @@ git commit -m "feat(pipeline): chunk blocks in a retranslation job"
   - `RetranslateBlocksOut(BaseModel)` with `blocks: list[BlockOut]`, `failed: list[str]`, `error: str | None = None`, `job: JobOut`.
   - `POST /api/projects/{slug}/blocks/retranslate` returning `RetranslateBlocksOut`.
 
-- [ ] **Step 1: Write failing API tests** in `tests/api/test_blocks_edit.py`
+- [x] **Step 1: Write failing API tests** in `tests/api/test_blocks_edit.py`
 
 ```python
 async def test_retranslate_blocks_translates_every_listed_block_in_one_job(
@@ -216,12 +216,12 @@ async def test_retranslate_blocks_validates_refuses_edits_and_reports_partial_fa
 
 Add a running-job case to the same test or a separate test asserting the batch route returns `409 job_running` while a job holds the engine.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `uv run pytest tests/api/test_blocks_edit.py -q --no-cov`
 Expected: FAIL with 404/405 for `/blocks/retranslate` because the route does not exist.
 
-- [ ] **Step 3: Implement schemas and route**
+- [x] **Step 3: Implement schemas and route**
 
 In `schemas.py` after `RetranslateOut`:
 
@@ -264,7 +264,7 @@ Implementation behavior:
 - Fetch each block after recheck and return `RetranslateBlocksOut(blocks=await blocks_out(project, records), failed=outcome.failed, error=outcome.error, job=JobOut.of(outcome.job))`. Partial and total engine failures return 200 with `failed`/`error`; `409`, `429`, `503`, `504`, `404`, `422` still come from manager/validation/error handlers.
 - Update the module docstring ("paginated listing, manual edits and retranslation") and route docstring with the batch behavior.
 
-- [ ] **Step 4: Regenerate OpenAPI files**
+- [x] **Step 4: Regenerate OpenAPI files**
 
 Run:
 ```bash
@@ -273,13 +273,13 @@ pnpm -C web gen:api
 ```
 Expected: `web/src/lib/api/openapi.json` and `schema.d.ts` gain `RetranslateBlocksIn`/`RetranslateBlocksOut` and the `/blocks/retranslate` path.
 
-- [ ] **Step 5: Run backend and schema tests**
+- [x] **Step 5: Run backend and schema tests**
 
 Run: `uv run pytest tests/api/test_blocks_edit.py tests/api/test_app.py -q --no-cov`
 Run: `pnpm -C web test -- src/lib/api/schema.test.ts`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/openbooktranslation/server/schemas.py src/openbooktranslation/server/routers/blocks.py tests/api/test_blocks_edit.py web/src/lib/api/openapi.json web/src/lib/api/schema.d.ts
@@ -305,7 +305,7 @@ git commit -m "feat(api): retranslate a list of blocks in one job"
   - `allAttentionBlocks(slug, documents, issues) -> Promise<BlockOut[]>` exported from `reviewApi.ts`.
   - New review message keys: `retranslateAll`, `retranslatingAll`, `retranslateAllHint`, `batchDone(done)`, `batchPartial(done, failed)`, `batchNothing`, `batchEditsTitle(n)`, `batchEditsBody`, `replaceEdits`.
 
-- [ ] **Step 1: Write failing component tests** in `ReviewPage.test.tsx`
+- [x] **Step 1: Write failing component tests** in `ReviewPage.test.tsx`
 
 Add a route handler in `serve` overrides for `POST ${BASE}/blocks/retranslate`. Write these tests:
 
@@ -315,12 +315,12 @@ Add a route handler in `serve` overrides for `POST ${BASE}/blocks/retranslate`. 
 4. **Stale empty attention list.** Mock attention listings returning no matching blocks while footer counts attention > 0; click button; assert no POST and toast `Nothing needs attention now.`.
 5. **Disabled while a job runs.** Render with `GET ${BASE}` returning a book whose `latest_job.status` is `'running'`; in Needs attention view assert `Retranslate all` is disabled.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `pnpm -C web test -- src/features/review/ReviewPage.test.tsx`
 Expected: FAIL (button/message keys/routes missing; TypeScript may also complain once keys added partially).
 
-- [ ] **Step 3: Implement API helpers and messages**
+- [x] **Step 3: Implement API helpers and messages**
 
 - In `types.ts` add:
   ```ts
@@ -340,7 +340,7 @@ Expected: FAIL (button/message keys/routes missing; TypeScript may also complain
   - Export `async function allAttentionBlocks(slug, documents, issues): Promise<BlockOut[]>`: filter documents by `chapterMayMatch(d, 'attention', issues)`; for each matching chapter, run `filterQueries('attention')` queries concurrently, loading all pages (`limit: 500`, `offset` advancing until `items.length >= page.total` or empty page) with `api.blocks(slug, doc.idx, {...query, offset, limit: 500})`; merge each chapter's lists with `mergeBySeq`, flatten, and filter with `needsAttention`. Keep reading order across chapters.
 - Add the nine message keys to `en`, `pt` and `es` in `web/src/i18n/messages/review.ts` with the exact English strings above and idiomatic Portuguese/Spanish translations (singular/plural handled inside the functions; `batchPartial` includes both counts).
 
-- [ ] **Step 4: Implement Review UI in `ReviewPage.tsx`**
+- [x] **Step 4: Implement Review UI in `ReviewPage.tsx`**
 
 In `ReviewTools`:
 - Add imports: `RotateCcw` from `lucide-react`, shadcn `Dialog`, `DialogContent`, `DialogDescription`, `DialogFooter`, `DialogHeader`, `DialogTitle`, `allAttentionBlocks`, `reviewApi`, and types as needed.
@@ -358,13 +358,13 @@ In `ReviewTools`:
   - Only when `filter === 'attention' && attention > 0`: a `Tooltip` with `TooltipTrigger asChild` wrapping `<Button variant="ghost" size="sm" onClick={() => void retranslateAllAttention()} disabled={running || working}>{working ? <Loader2 className="animate-spin" /> : <RotateCcw />} {working ? t.retranslatingAll : t.retranslateAll}</Button>` and `TooltipContent` = `t.retranslateAllHint`.
 - Render the edit-confirmation `Dialog` (portal) with `open={pending != null}`, title `t.batchEditsTitle(pending?.edited ?? 0)`, description `t.batchEditsBody`, cancel button `getT().common.cancel` (closes dialog, disabled while working), confirm button `t.replaceEdits` (sets `pending` to null, calls `void runBatch(ids, true)`). Keep dialog translation-aware via hooks; `useT().review` and `useT().common` available in component.
 
-- [ ] **Step 5: Run component tests and typecheck**
+- [x] **Step 5: Run component tests and typecheck**
 
 Run: `pnpm -C web test -- src/features/review/ReviewPage.test.tsx`
 Run: `pnpm -C web check`
 Expected: PASS, no type errors.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add web/src/lib/api/types.ts web/src/features/review/reviewApi.ts web/src/i18n/messages/review.ts web/src/features/review/ReviewPage.tsx web/src/features/review/ReviewPage.test.tsx
@@ -385,7 +385,7 @@ git commit -m "feat(web): add Retranslate all button for needs attention"
 - Consumes: the button from Task 3 and batch route from Task 2.
 - Produces: Playwright coverage and docs for the new behavior.
 
-- [ ] **Step 1: Add the Playwright test** in `web/e2e/review.spec.ts`
+- [x] **Step 1: Add the Playwright test** in `web/e2e/review.spec.ts`
 
 ```ts
 test('retranslates every paragraph that needs attention in one batch', async ({ page }) => {
@@ -400,7 +400,7 @@ test('retranslates every paragraph that needs attention in one batch', async ({ 
 })
 ```
 
-- [ ] **Step 2: Update docs**
+- [x] **Step 2: Update docs**
 
 - `docs/architecture.md` §Retranslate line: describe chunking the retranslate job's blocks with `chunk_tokens` (no longer "one-chunk") and aggregating done/failed/error.
 - `docs/architecture.md` API table: add `POST /api/projects/{slug}/blocks/retranslate` with `block_ids`, same options as single-block retranslate, response `{blocks, failed, error, job}`, partial failures in 200.
@@ -408,7 +408,7 @@ test('retranslates every paragraph that needs attention in one batch', async ({ 
 - `docs/user-guide.md` Review section: explain the **Retranslate all** button under Needs attention, whole book, edited confirmation.
 - `CHANGELOG.md` under `## [Unreleased]`: add a concise `### Added` bullet describing the batch **Retranslate all** button in Review and the API route.
 
-- [ ] **Step 3: Run targeted verification**
+- [x] **Step 3: Run targeted verification**
 
 Run:
 ```bash
@@ -423,12 +423,12 @@ Run Playwright review spec if browsers/install available:
 `pnpm -C web test:e2e -- e2e/review.spec.ts`
 Expected: PASS. (If the local Playwright install is unavailable, report that explicitly rather than claiming the e2e ran.)
 
-- [ ] **Step 4: Run coverage gate**
+- [x] **Step 4: Run coverage gate**
 
 Run: `uv run pytest` and `pnpm -C web test`
 Expected: PASS, coverage gate green, schema test green.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add web/e2e/review.spec.ts docs/architecture.md docs/user-guide.md CHANGELOG.md

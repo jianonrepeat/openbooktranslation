@@ -18,16 +18,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **See every correction at once:** in Review, **Needs attention** and **Corrected** have a **Show changes** switch, on by default, that marks what the review pass changed in every corrected paragraph, without opening them one by one. A paragraph's own **Hide changes** still works.
 
+- **Refine glossary:** **Glossary and style** now has a **Refine glossary** button that asks the engine to propose three kinds of changes for every entry: **Add** similar terms (plurals, variants) that occur in the book, each with translation, note and occurrence count; **Refine note** — improve an entry's guidance note (the translation itself is never touched); **Remove** — flag redundant entries, with occurrence count so you can judge safety (count 0 = removing changes nothing). You check what to apply; everything stages as unsaved edits until you click **Save**. New `POST /api/projects/{slug}/glossary/recommend` route.
+
+- **Glossary occurrence counts:** every glossary term shows how many times it occurs in the book (whole word, case-insensitive), so you can tell which terms actually matter. New `GET /api/projects/{slug}/glossary/counts` route.
+
+- **Reorganize glossary:** a toolbar button sorts glossary rows by occurrence count (most in book first); click again to restore the original order.
+
+- **Fine filter in Review:** the Review filters gain **Fine**, which shows the paragraphs whose findings were marked as fine, and **Unmark all as fine** re-opens every finding you marked at once (the review's own confirmations keep their **Undo all confirmations**).
+
+- **Glossary drift warnings:** when a compound term's translation does not carry its root term's established rendering (say, "Crawler Killer" translated without the rendering of "Crawler"), the glossary table flags the row and offers to unify it.
+
 - **Misaligned paragraphs:** when a model drifts while translating, each paragraph can end up with the translation of the next one, and nothing noticed it because every paragraph got an answer. With the meaning checks on, the checks now flag a run of paragraphs whose translations belong to their neighbours as **Misaligned**, an error that says to retranslate them.
 
 - **One dialogue style for the whole book:** a translation could open some lines of dialogue with a dash and put others between quotation marks, even in the same chapter. The analysis now chooses the style published fiction in the target language uses (always quotation marks for English, German or Japanese, and dashes for Portuguese, Spanish or Russian, whatever a small model answers), and **Glossary and style** lets you change it (dashes, quotation marks or no rule). The translation and the review follow it, and the checks flag paragraphs of dialogue that do not (**Dialogue** in Review), so the review corrects them.
-
-### Added
-
-- **The app opens in a window of its own:** clicking the app's icon now opens it in a window without tabs or an address bar, like an installed app, when Chrome, Chromium, Microsoft Edge or Brave is installed (Edge always is on Windows). Closing the window quits the app. While a book is being translated, the browser first asks whether to leave; if you leave, the translation stops and continues from where it stopped the next time you open the book. **Quit** closes the window too. Without one of those browsers the app opens in a browser tab, as before. **Settings → Advanced → Open the app in** switches back to a tab, and `obt launch --browser` opens one once ([ADR 0018](docs/adr/0018-app-window-via-chromium-app-mode.md)).
-- **Meaning checks with embeddings (optional):** an embedding model compares the meaning of the original and the translation across languages, without engine requests. The checks then also flag **sentences left out of the translation, or added to it** (shown as **Meaning** in Review), and the review pass corrects exactly those parts. With it, each request can also carry the most similar passages already translated elsewhere in the book (so recurring phrases and voices stay the same), and the analysis can read varied passages instead of only chapter openings. The model runs in your own Ollama (`bge-m3`) or inside the app (the `embed` add-on, about 155 MB, and a model of about 130 MB downloaded once); none of it needs PyTorch. Turn it on in **Settings → Quality → Meaning checks**, which also downloads the model with progress, or in the new **Also check the meaning?** step of the setup assistant. It is off by default, and when the model is missing or Ollama is not running the translation goes on without it. `obt embeddings list|pull` manage the in-app models ([ADR 0017](docs/adr/0017-optional-embeddings-without-pytorch.md)).
-- **Review progress and time spent:** the Translate screen used to show 100% and "Finishing up" for as long as the review ran. The review now has a progress bar of its own, with its time left and speed, and the screen says how long the translation, the review and the whole book took (time paused waiting for a usage limit is not counted).
-- **Default engine and model in Settings:** **Settings → Translation** now opens with **Default engine and model for new books**, the same select as a book's, instead of a hint that sent you to the Engines cards. Translation comes before Engines in the settings window, and the default engine's card shows its model.
 
 ### Changed
 
@@ -36,6 +39,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Glossary names as books in the target language write them:** the analysis now asks for the established form of a famous character, person, place or work (Dom Quixote, Liev Tolstói), for names in another alphabet transliterated the way the target language does, and for titles and forms of address translated (Monsieur, Herr, Monseigneur), and its style notes now say how characters address each other and how the book writes dates and times. A small model still misses some (it kept "Seine" in Portuguese).
 
 - **No more commands to type:** when the in-app meaning checks need the `embed` add-on, **Settings → Quality → Meaning checks** now has an **Install add-on** button. The app closes, installs it and opens again, and says whether it worked. The setup assistant installs it once you finish it, so the app restarts only once. A PDF import that needs the `pdf` add-on offers the same button. Both work for an app installed with the installer; any other install gets a sentence instead of a command. **Settings → Advanced** gets **Restart now** for a change that needs a restart, and the screen after **Quit** no longer suggests a terminal command ([ADR 0019](docs/adr/0019-no-shell-commands-in-the-ui.md)).
+
+- **Dismissals are per finding:** marking one finding as fine no longer marks the other findings of the same check in the same paragraph — each carries its own dismissal, and a dismissal survives a checks re-run while the translation is unchanged and the same finding comes back. The dismiss endpoints take the finding id now (`PUT`/`DELETE /api/projects/{slug}/blocks/{block_id}/dismissals/{finding_id}`, instead of `.../{check}`); existing dismissals are kept, with who marked them and why.
+
+- **The analysis reuses established renderings:** the terms the glossary already has now reach the analysis as `term = rendering`, so a compound containing a known term is translated with its established rendering instead of an invented one, and batches propose consistent terms.
 
 ### Fixed
 
@@ -63,6 +70,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **A long review request that hits the model's limit is no longer skipped:** the review split nothing, so a chapter with many warnings could hit the length limit of a local model and was left unreviewed, job after job. It is now split in halves until the parts get through.
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- **The app opens in a window of its own:** clicking the app's icon now opens it in a window without tabs or an address bar, like an installed app, when Chrome, Chromium, Microsoft Edge or Brave is installed (Edge always is on Windows). Closing the window quits the app. While a book is being translated, the browser first asks whether to leave; if you leave, the translation stops and continues from where it stopped the next time you open the book. **Quit** closes the window too. Without one of those browsers the app opens in a browser tab, as before. **Settings → Advanced → Open the app in** switches back to a tab, and `obt launch --browser` opens one once ([ADR 0018](docs/adr/0018-app-window-via-chromium-app-mode.md)).
+- **Meaning checks with embeddings (optional):** an embedding model compares the meaning of the original and the translation across languages, without engine requests. The checks then also flag **sentences left out of the translation, or added to it** (shown as **Meaning** in Review), and the review pass corrects exactly those parts. With it, each request can also carry the most similar passages already translated elsewhere in the book (so recurring phrases and voices stay the same), and the analysis can read varied passages instead of only chapter openings. The model runs in your own Ollama (`bge-m3`) or inside the app (the `embed` add-on, about 155 MB, and a model of about 130 MB downloaded once); none of it needs PyTorch. Turn it on in **Settings → Quality → Meaning checks**, which also downloads the model with progress, or in the new **Also check the meaning?** step of the setup assistant. It is off by default, and when the model is missing or Ollama is not running the translation goes on without it. `obt embeddings list|pull` manage the in-app models ([ADR 0017](docs/adr/0017-optional-embeddings-without-pytorch.md)).
+- **Review progress and time spent:** the Translate screen used to show 100% and "Finishing up" for as long as the review ran. The review now has a progress bar of its own, with its time left and speed, and the screen says how long the translation, the review and the whole book took (time paused waiting for a usage limit is not counted).
+- **Default engine and model in Settings:** **Settings → Translation** now opens with **Default engine and model for new books**, the same select as a book's, instead of a hint that sent you to the Engines cards. Translation comes before Engines in the settings window, and the default engine's card shows its model.
+
 ### Changed
 
 - **Parallel requests keep the context:** with *Parallel requests* above 1, the requests used to take neighbouring passages of the same chapter, so a passage could be sent before the one just before it was translated, and went without it as context (a dialogue across the cut, who is speaking, how characters address each other). Now each request works on a different chapter, in order, so every passage gets the text before it, as with one request at a time. When fewer chapters are left than requests, a long chapter is split in two, and only the passage where its second half starts misses that context.
@@ -77,8 +93,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Translate:** the paragraph count and status now line up with the big percentage, and a long status is cut short instead of wrapping.
 - **Linux:** the app's icon no longer shows as a generic one in GNOME when another app left a stale icon cache; installing the shortcuts rebuilds it.
 - **Engine select:** engines that are not set up no longer show in a book's engine select, with their models, for the few seconds until their check answers.
-
-## [0.3.0] - 2026-12-08
 
 ## [0.2.0] - 2026-12-07
 

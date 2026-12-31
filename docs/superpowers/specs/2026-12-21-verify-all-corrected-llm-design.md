@@ -222,6 +222,34 @@ New template `pipeline/prompts/verify.j2` and `render_verify_system(...)` in `pr
 - Docs: `docs/architecture.md` (revision/verification data, verifier prompt, API table,
   Review screen), `docs/user-guide.md` Review section (Verify all, tags, mark as fine),
   `CHANGELOG.md` Unreleased.
+
+## Decisions after the plan
+
+These shipped with the feature but were not in the plan above; recorded here so the doc
+stays the record of why the code looks the way it does.
+
+- **Live progress (deviation from the non-goal above).** Verify publishes `job.progress`
+  events (`job_id=None`) on `GET /api/projects/{slug}/verify/events`, and polish streams
+  `review.progress` plus lifecycle events on `GET /api/projects/{slug}/polish/events`. The
+  Translate screen needed a live polish bar, and verify runs long enough on a whole book to
+  want one too. The polish stream ends on its terminal event
+  (`job.completed`/`job.failed`/`job.cancelled`); the verify stream ends when the client
+  disconnects or the server stops (there is no job row to terminate it).
+- **Verify timeout.** The route passes the server's per-batch timeout option
+  (`retranslate_timeout`, shared with Retranslate all); the manager budgets
+  `timeout × chunks` and answers 504 past it. Without it the 504 was unreachable and a hung
+  engine request held the project lock indefinitely.
+- **Show changes switch.** Needs attention and Corrected get a **Show changes** switch, on
+  by default, marking what the review pass changed in every corrected paragraph. A
+  paragraph's own **Hide changes** still overrides it. Small, presentational; no server
+  change (the revision is already on the block).
+- **Confirmed filter and bulk undo.** A **Confirmed by review** filter lists paragraphs the
+  review pass marked as fine, with **Undo all confirmations**; the **Fine** filter lists
+  every marked-as-fine paragraph, with **Unmark all as fine** for the user's own. Both bulk
+  actions run browser-side over the block listing (which already carries each finding's
+  dismissal) through one shared helper; there is no server batch route, deliberately — the
+  listing is paged and the undo is one DELETE per finding, the same shape as the other
+  per-block actions.
 - Gates: `uv run pytest`, `uv run ruff check . && uv run ruff format --check .`,
   `uv run pyright`, `pnpm -C web test`, `pnpm -C web check`, `pnpm -C web lint`,
   `pnpm -C web build` if practical, and Playwright review spec when browsers are available.
